@@ -1,6 +1,8 @@
-# ffr — a fast file helper & host-side MCP server
+# ffr-mcp — fast file search & Windows host-side MCP server
 
-`ffr` is a single-binary Rust tool for AI agents (and humans) on Windows. One ~4 MB exe, ~10 ms startup, three faces:
+**English** | [简体中文](README.zh-CN.md)
+
+`ffr-mcp` (binary `ffr`) is a **Model Context Protocol (MCP) server** + CLI for Windows: a fast file helper and host-side toolbox for AI agents. 36 MCP tools — file search (`ls`, `find`, `grep`, `du`, `report`, SQLite `index`/`query`/`diff`) and host actions (`run`, write, registry, services, ports, Event Log, screenshots, clipboard, windows, background jobs, app restart) — in a single ~4 MB Rust exe with ~10 ms startup and no runtime. Works with **Claude Desktop, Claude Code, Codex** and any MCP-capable client.
 
 - **MCP server over stdio** — `ffr.exe mcp` exposes **36 tools**: 14 read-only file/search tools plus 22 host-side tools that act outside the agent sandbox (run processes, edit files, read the registry / services / event log / TCP endpoints, take screenshots, manage background jobs, restart apps, …).
 - **CLI** with the same commands — `ffr.exe grep ERROR C:\logs --ignore-case`.
@@ -199,6 +201,10 @@ python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
 38 checks: MCP protocol negotiation / tool schema / stdin guards, filesystem safety regressions (byte-exact patch, mv overwrite guard, cp self-inclusion, job PID-reuse guard, streaming logs), and an FFI smoke pass (sysinfo, svc, net, eventlog, handles, reg). Needs a Windows desktop session; no admin rights required.
+
+## Keywords / topics
+
+`mcp` · `mcp-server` · `model-context-protocol` · `claude` · `claude-desktop` · `claude-code` · `codex` · `windows` · `rust` · `file-search` · `grep` · `filesystem` · `desktop-automation` · `ai-agents` · `tool-use` · `cli`
 
 ## License
 

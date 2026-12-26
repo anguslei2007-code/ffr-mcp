@@ -1,0 +1,213 @@
+# ffr-mcp — 快速文件搜索与 Windows 主机侧 MCP 服务器
+
+[English](README.md) | **简体中文**
+
+`ffr-mcp`（二进制名 `ffr`）是面向 AI Agent 的 Windows **MCP（Model Context Protocol）服务器** + CLI：一个快速文件助手，也是沙箱之外的主机侧工具箱。单个 ~4 MB 的 Rust 可执行文件、~10 ms 启动、零运行时依赖，提供 **36 个 MCP 工具** —— 文件搜索（`ls`、`find`、`grep`、`du`、`report`、SQLite `index`/`query`/`diff`）与主机操作（`run`、写文件、注册表、服务、TCP 端口、事件日志、截图、剪贴板、窗口、后台任务、重启应用）。适配 **Claude Desktop、Claude Code、Codex** 以及任何支持 MCP 的客户端。
+
+它有三种形态：
+
+- **stdio MCP 服务器** — `ffr.exe mcp` 暴露 **36 个工具**：14 个只读文件/搜索工具 + 22 个主机侧工具（在 Agent 沙箱之外执行进程、编辑文件、读注册表/服务/事件日志/TCP 端口、截图、后台任务、重启应用…）。
+- **命令行** — 与 MCP 工具同名的命令：`ffr.exe grep ERROR C:\logs --ignore-case`。
+- **单次调用** — `ffr.exe call TOOL '{json}'`。
+
+全原生 Windows API 实现（无 Python/Electron/Node 运行时）。它是 Python 版 `ff` 工具的 Rust 重写。
+
+## 为什么选 ffr
+
+- **快**：进程启动 ~10 ms（比 `findstr` 还快）；流式 `grep` 在大日志和上千个小文件上都快于 `findstr`；`report` 一次遍历给出全部结论（不用扫五遍）。
+- **单文件、零运行时**：原生 Win32 API（ReadDirectoryChangesW、NTFS USN 日志、Restart Manager、wevtapi、IP Helper、Shell 激活…），不依赖 Python/Node/Electron。
+- **一个 MCP 服务器 36 个工具**：Agent 在沙箱外需要的全套能力 —— 文件与搜索、SQLite 快照（`index`/`diff`/`query`）、进程执行、注册表、服务、TCP 端口表、事件日志、窗口、剪贴板、截图、计划任务、后台任务、重启应用。
+- **面向超大目录**：`--budget/--state` 断点续扫、超时、逐文件流式处理（不整文件读入）、输出封顶、日志反向分块尾读。
+- **对 Agent 友好的输出**：默认裸 TAB 行，`--json`/`--jsonl`/`--tsv` + `--fields`；稳定退出码（`0` 成功 / `1` 出错 / `3` 无匹配）；`batch` 一次往返打包多个调用。
+
+## 环境要求
+
+- **Windows 10/11 x64**（主要目标）。CLI 文件/搜索工具也能在 Unix 编译；主机侧工具仅 Windows，其他平台返回 "Windows only"。
+- **构建**：Rust stable（在 1.98 上测试）+ MSVC 链接器（VS 2022 Build Tools），目标 `x86_64-pc-windows-msvc`。
+- **测试**：Python 3.8+。
+
+## 构建
+
+```powershell
+cargo build --release --target x86_64-pc-windows-msvc
+# -> target\x86_64-pc-windows-msvc\release\ffr.exe
+```
+
+`.cargo/config.toml` 给 8 个只有主机侧工具才用到的 DLL 加了 MSVC `/DELAYLOAD` 链接参数（`SHELL32`、`wevtapi`、`ADVAPI32`、`IPHLPAPI`、`USER32`、`RstrtMgr`、`GDI32`、`bcryptprimitives` + `delayimp.lib`）：首次调用才加载，进程启动从 ~17 ms 降到 ~10 ms，行为不变。不需要可删掉该文件。
+
+## 一键部署（Windows）
+
+在仓库目录下（PowerShell）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+脚本会：
+
+1. 需要时用 cargo 构建 `ffr.exe`（或复用已有二进制/已安装副本），
+2. 安装到 `%LOCALAPPDATA%\Programs\ffr\ffr.exe` 并把该目录加进用户 PATH，
+3. 把 `ff` MCP 服务器注册进 Claude Desktop 的 `claude_desktop_config.json` 和 Codex 的 `~/.codex/config.toml`（已有文件先备份为 `*.bak-<时间戳>`；其它 MCP 服务器不动）。
+
+完成后重启 Claude Desktop / Codex 即可加载。
+
+参数：`-Exe <路径>`（用指定二进制）、`-NoBuild`、`-SkipClaude`、`-SkipCodex`、`-SkipPath`、`-InstallDir <目录>`、`-ClaudeConfig <文件>`、`-CodexConfig <文件>`。
+
+### 部署提示词（直接发给你的 AI）
+
+如果你的 Agent 能执行 shell 命令，把这段发给它：
+
+```text
+请在本机（Windows）部署 ffr MCP 服务器：
+1. 如果已有 ffr 仓库就进入该目录；没有就问我本地路径（或自行 clone）。
+2. 如未构建：cargo build --release --target x86_64-pc-windows-msvc
+   （若找不到 cargo，先停下并告诉我安装 Rust（https://rustup.rs）和 VS Build Tools）。
+3. 运行：powershell -ExecutionPolicy Bypass -File .\install.ps1
+   它会装到 %LOCALAPPDATA%\Programs\ffr\ffr.exe、加入 PATH，并把 "ff" 服务器合并进
+   Claude Desktop 的 claude_desktop_config.json 与 ~\.codex\config.toml
+   （已有文件先备份；不要删除或改动其它 MCP 服务器）。
+4. 验证安装输出显示 "ffr 3.3-rust"（& "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version），
+   并且配置里出现 mcpServers.ff / [mcp_servers.ff]，command 指向 …\ffr.exe、args 为 ["mcp"]。
+5. 完成后提醒我完全退出并重启 Claude Desktop / Codex，然后确认 ff MCP 已连接且有 36 个工具
+   （随便 ls 一个目录即可验证）。
+```
+
+## 作为 MCP 服务器使用
+
+`ffr.exe mcp` 通过 stdio 说 MCP（换行分隔的 JSON-RPC 2.0）。`initialize` 在支持的协议版本中协商（`2026-07-28`、`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`；其它一律回 `2025-03-26`）。工具经 `tools/list` / `tools/call` 提供。
+
+Claude Desktop（`claude_desktop_config.json`）：
+
+```json
+{
+  "mcpServers": {
+    "ff": { "command": "C:\\path\\to\\ffr.exe", "args": ["mcp"] }
+  }
+}
+```
+
+Codex / 其他 TOML 客户端：
+
+```toml
+[mcp_servers.ff]
+command = "ffr.exe"
+args = ["mcp"]
+```
+
+## 命令行速查
+
+```powershell
+ffr --version
+ffr ls C:\some\dir --long --sort size
+ffr report D:\data --json
+ffr find D:\data --name "*.log" --detail
+ffr grep ERROR C:\logs --ignore-case --max 50
+ffr read C:\logs\app.log --tail 200 -n
+ffr index C:\Users --db C:\idx.sqlite --exclude node_modules --exclude .git
+ffr du C:\Users --db C:\idx.sqlite -d 2
+ffr diff C:\old.sqlite C:\new.sqlite --top 30
+ffr query C:\idx.sqlite "SELECT path,size FROM entries WHERE kind=0 ORDER BY size DESC LIMIT 20"
+ffr run --shell cmd --timeout 30 -- "dir C:\"
+ffr job start -- python -m http.server 8000
+ffr restart notepad
+ffr call report '{"path":"D:\\data","budget":20}'
+ffr tools
+```
+
+输出约定：默认裸 TAB 分隔行（无表头）；适用处支持 `--json`、`--jsonl`、`--tsv`（+ `--fields a,b,c`）。退出码：`0` 成功、`1` 出错、`3` 无匹配（find / grep / recent）。长扫描支持 `--budget 秒数 --state 文件` 暂停并续扫。
+
+## 性能亮点
+
+![ffr 对比 Windows 原生工具 — 提速倍数图（对数刻度）](docs/benchmark.png)
+
+开发期基准的代表性结果（中位墙钟时间，Windows 11 x64，AMD Ryzen 9 8940HX 16C/32T；基线为同机同轮实测的 Windows 内置工具；数字因机器/负载而异；提速 = 基线 ÷ ffr）：
+
+| 任务 | ffr | 基线 | 提速 |
+|---|---:|---:|---:|
+| `sysinfo`（系统概况） | 16.5 ms | PowerShell 3802.8 ms | **230×** |
+| `read --tail` 大文件尾部 | 12.4 ms | PowerShell 510.6 ms | **41.1×** |
+| `eventlog --messages`（日志消息解析） | 16.9 ms | PowerShell 382.5 ms | **22.6×** |
+| `read --head` 大文件头部 | 13.0 ms | PowerShell 274.0 ms | **21.1×** |
+| `svc --filter`（服务过滤） | 12.7 ms | PowerShell 243.6 ms | **19.2×** |
+| `grep` 22 MB 正则忽略大小写 | 21.6 ms | findstr 269.4 ms | **12.5×** |
+| `ls`（目录枚举） | 12.8 ms | cmd dir 29.2 ms | **2.28×** |
+| `net --listen`（TCP 端口枚举） | 11.4 ms | netstat 21.9 ms | **1.92×** |
+| `grep` 22 MB 字面量 | 26.8 ms | findstr 49.6 ms | **1.85×** |
+| `du`（递归目录统计） | 14.8 ms | robocopy 26.9 ms | **1.82×** |
+| `find`（递归查找） | 17.4 ms | cmd dir /s 28.4 ms | **1.63×** |
+| `grep` 30 个日志文件 | 11.4 ms | findstr 17.9 ms | **1.57×** |
+
+进程启动约 10 ms（`--version`）—— 比无参数 `findstr`（13.2 ms）快、比 PowerShell 快 30 倍以上。
+
+## 工具一览（36 个）
+
+### 文件与搜索 —— 只读（14）
+
+| 工具 | 说明 |
+|---|---|
+| `ls` | 列目录（名字+类型；`long` 加大小/时间；`sort name\|size\|time`、`reverse`、`limit`）。默认不 stat。 |
+| `stat` | 一个或多个路径的大小/时间/存在性。 |
+| `du` | 递归目录大小（字节数+文件数）；`depth`、`top`、`db`（用索引）、`budget`/`state`。 |
+| `report` | 一次遍历的目录体检：总量、Top 目录、最大文件、最近文件、年龄直方图。 |
+| `big` | 树上最大的文件（可加 `hours` 只看近期）。 |
+| `recent` | 最近 N 小时 / 某日期以来修改的文件。 |
+| `find` | 按名字 glob / 大小 / 年龄找文件或目录；`detail` 返回 stat 行。 |
+| `grep` | 文件内容正则/字面量搜索 → `path:line:text`。`ignore_case`、`files_only`、`max`、`binary`（字节偏移+可读片段）、`max_file_size_mb`（0=不限；>32 MB 流式扫）。 |
+| `read` | 按行读文件：`head` / `tail`（大文件 seek 尾读）/ `start`+`lines` / `all`；`number` 加行号。 |
+| `index` | 一次扫描写入 SQLite 快照（`db`）；`exclude` 按目录名 glob 剪枝（可重复）。 |
+| `diff` | 对比两个索引快照：新增/删除/变大/变小。 |
+| `query` | 对索引执行只读 SQL。表：`entries(path, kind, size, mtime)`、`meta(k, v)`。 |
+| `watch` | Windows：`ReadDirectoryChangesW` 监听 N 秒，列出变大的文件。 |
+| `usn` | Windows（管理员）：读 NTFS USN 变更日志并还原完整路径。 |
+
+### 主机侧操作（22）
+
+| 工具 | 说明 |
+|---|---|
+| `run` | 在主机运行进程并回传 stdout/stderr/退出码。`shell` none\|sh\|bash\|cmd\|ps\|pwsh、`cwd`、`timeout`（Windows 下杀整棵进程树）、`stdin`（字符串）/ `stdin_file`、`env`（`KEY=VALUE`）、`max_bytes` 每流、`elevate`（UAC）、`json`。 |
+| `write` | 写/追加/打补丁。内容：`text` 或 `stdin_file`；`append`、`mkdirs`。补丁：`old` + `new`（+ `all`），**字节级**（二进制安全）。`dry_run`。 |
+| `cp` | 复制文件/目录：`paths=[SRC..., DST]`、`recursive`、`dry_run`。拒绝把目录复制进自身。 |
+| `mv` | 移动/改名：`paths=[SRC..., DST]`。目标已存在默认拒绝（`force=true` 才覆盖）；仅真实跨卷错误才回退 copy+delete。`dry_run`。 |
+| `rm` | 删除文件/目录：`recursive`、`trash`（进回收站）、`dry_run`。 |
+| `mkdir` | 建目录：`parents`、`dry_run`。 |
+| `touch` | 创建空文件或更新修改时间。 |
+| `reg` | 读注册表：如 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run`；`value`、`max`。 |
+| `eventlog` | 读 Windows 事件日志：`log`、`max`、`level`、`event_id`、`since`、`messages`。 |
+| `svc` | 列出服务（name/state/start/pid/display；`filter`、`state`、`running`）或启动项（`startup`）。 |
+| `net` | 带归属进程的 TCP 监听+连接（IPv4 与 IPv6；`listen`、`pid`）。 |
+| `sysinfo` | 主机概况：主机名、CPU、内存、磁盘、屏幕尺寸、uptime、pid、是否提权。 |
+| `handles` | 哪个进程占用着文件/目录（Restart Manager）。 |
+| `windows` | 顶层窗口：hwnd、pid、进程、标题、类名、可见性、矩形；`all`、`filter`。 |
+| `clip` | 读剪贴板文本，或设置（`set`、`set_file`）。 |
+| `screen` | 截全屏存 PNG（`out`，默认 `%TEMP%\ff-screen-<ts>.png`）。 |
+| `schedule` | 名字为 `ff-<name>` 的 Windows 计划任务：`list` / `add`（`at`、`cmd`、`daily`、`date`）/ `del`。 |
+| `open` | 用默认程序打开文件、目录或 URL（ShellExecute）。 |
+| `fetch` | 经主机 curl 发 HTTP(S) 请求（`out`、`timeout`、`header`）。仅 `http://`/`https://`，协议受限，最多 10 次重定向。 |
+| `job` | 后台任务：`start`（`cmd`、`name`、`cwd`、`shell`）、`list`、`logs`（流式；`tail`、`err`）、`stop`（核验进程创建时间，防 PID 复用）、`clean`。日志在 `%TEMP%\ffjobs`。 |
+| `batch` | 一次往返执行多个工具调用：`calls=[{tool, args}, ...]` → `{"results": [{tool, ok, code, text}, ...]}`。 |
+| `restart` | 按名字（如 `notepad`、`claude`、`codex`）或 `pid` 杀掉全部匹配进程（有系统关键进程护栏），`wait` 秒（默认 2）后按原始命令行重新拉起主实例；MSIX/Store 打包应用走 `explorer shell:AppsFolder\<AUMID>` 激活。`relaunch=false` 只杀；`dry_run` 预演。 |
+
+## 安全与行为说明
+
+- 主机侧工具以**你的用户权限执行、无确认提示** —— 和你在终端里跑的脚本一样。对 `rm`、`mv`、`write` 请自觉谨慎。
+- `rm` 默认永久删除（`trash=true` 进回收站）；`mv` 不静默覆盖（需 `force`）。
+- `watch --seconds`、`--budget`、`restart --wait` 有范围校验（有限值 0..86400 / 0..3600）。
+- **MCP 模式下 `write stdin=true` 与 `run stdin="-"` 会被拒绝** —— 主机 stdin 就是 JSON-RPC 通道。（CLI 下两者可用。）
+- 对承载当前 MCP 会话的应用执行 `restart`（例如 `claude`）会断开该会话的连接；重启已先排程，所以 `wait` 秒后应用会自己回来。
+- `run --elevate` 会触发 UAC 弹窗；不带它时一切按调用者的完整性级别运行。
+
+## 测试
+
+```powershell
+python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
+```
+
+38 项检查：MCP 协议协商 / 工具 schema / stdin 防护，文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。需要 Windows 桌面会话，不需要管理员。
+
+## 关键词 / Topics
+
+`mcp` · `mcp-server` · `model-context-protocol` · `claude` · `claude-desktop` · `claude-code` · `codex` · `windows` · `rust` · `file-search` · `grep` · `filesystem` · `desktop-automation` · `ai-agents` · `tool-use` · `cli`
+
+## 许可
+
+[MIT](LICENSE)
