@@ -1,0 +1,148 @@
+// misc.rs — ff open / fetch / schedule (host-side conveniences).
+use std::io::Write;
+use std::process::Command;
+
+use crate::util::{Args, CmdResult, Ctx};
+
+// ------------------------------- open ------------------------------------- //
+pub fn cmd_open(a: &Args, cx: &mut Ctx) -> CmdResult {
+    let target = a.str("target");
+    if target.is_empty() {
+        return Err("ff open: missing PATH or URL".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(hwnd: *mut c_void, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
+        }
+        let wt: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+        let wo: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let r = unsafe { ShellExecuteW(std::ptr::null_mut(), wo.as_ptr(), wt.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+        if r <= 32 {
+            return Err(format!("ff open: ShellExecuteW failed (code {})", r));
+        }
+        let _ = writeln!(cx.out, "opened {}", target);
+        Ok(0)
+    }
+    #[cfg(not(windows))]
+    {
+        let st = Command::new("xdg-open").arg(&target).status();
+        match st {
+            Ok(s) if s.success() => {
+                let _ = writeln!(cx.out, "opened {}", target);
+                Ok(0)
+            }
+            Ok(s) => Err(format!("ff open: xdg-open exited with {:?}", s.code())),
+            Err(e) => Err(format!("ff open: cannot run xdg-open: {}", e)),
+        }
+    }
+}
+
+// ------------------------------- fetch ------------------------------------ //
+pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
+    let url = a.str("url");
+    if url.is_empty() {
+        return Err("ff fetch: missing URL".to_string());
+    }
+    // security: http(s) only, and never let the URL be parsed as curl options
+    let lower = url.trim().to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(format!("ff fetch: URL must start with http:// or https:// (got '{}')", url));
+    }
+    let timeout = a.float_or("timeout", 30.0);
+    let out = a.opt_str("out");
+    let headers = a.list("header");
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut c = Command::new(curl);
+    c.arg("-sS")
+        .arg("-L")
+        .arg("--proto")
+        .arg("=http,https")
+        .arg("--proto-redir")
+        .arg("=http,https")
+        .arg("--max-redirs")
+        .arg("10")
+        .arg("--max-time")
+        .arg(format!("{}", timeout));
+    for h in &headers {
+        c.arg("-H").arg(h);
+    }
+    if let Some(o) = &out {
+        c.arg("-o").arg(o);
+    }
+    c.arg("--").arg(&url);
+    if let Some(o) = &out {
+        let st = c.status().map_err(|e| format!("ff fetch: cannot run {}: {}", curl, e))?;
+        let code = st.code().unwrap_or(-1);
+        if code == 0 {
+            let sz = std::fs::metadata(o).map(|m| m.len()).unwrap_or(0);
+            let _ = writeln!(cx.out, "saved {} ({} bytes)", o, sz);
+            Ok(0)
+        } else {
+            Err(format!("ff fetch: curl exited with code {}", code))
+        }
+    } else {
+        let o = c.output().map_err(|e| format!("ff fetch: cannot run {}: {}", curl, e))?;
+        let _ = cx.out.write_all(&o.stdout);
+        let _ = cx.err.write_all(&o.stderr);
+        Ok(o.status.code().unwrap_or(-1))
+    }
+}
+
+// ------------------------------- schedule --------------------------------- //
+#[cfg(not(windows))]
+pub fn cmd_schedule(_a: &Args, cx: &mut Ctx) -> CmdResult {
+    let _ = writeln!(cx.err, "ff schedule: Windows only");
+    Ok(1)
+}
+
+#[cfg(windows)]
+pub fn cmd_schedule(a: &Args, cx: &mut Ctx) -> CmdResult {
+    let action = a.str("action");
+    let name = a.str("name");
+    let tname = if name.is_empty() { String::new() } else { format!("ff-{}", name) };
+    match action.as_str() {
+        "list" => {
+            let o = Command::new("schtasks.exe").args(["/Query", "/FO", "CSV", "/NH"]).output()
+                .map_err(|e| format!("ff schedule: schtasks failed: {}", e))?;
+            let text = String::from_utf8_lossy(&o.stdout).into_owned();
+            for line in text.lines() {
+                if !line.contains("\"\\ff-") && !line.contains("\\ff-") { continue; }
+                let cols: Vec<String> = line.split("\",\"").map(|s| s.trim_matches('"').to_string()).collect();
+                if cols.len() >= 2 {
+                    let nm = cols[0].trim_start_matches('\\').to_string();
+                    let _ = writeln!(cx.out, "{}\t{}\t{}", nm, cols[1], cols.get(2).map(|s| s.as_str()).unwrap_or(""));
+                }
+            }
+            Ok(0)
+        }
+        "add" => {
+            if tname.is_empty() { return Err("ff schedule add: need a NAME".to_string()); }
+            let at = a.str("at");
+            if at.is_empty() { return Err("ff schedule add: need --at HH:MM".to_string()); }
+            let cmd = a.str("cmd");
+            if cmd.is_empty() { return Err("ff schedule add: need --cmd \"...\"".to_string()); }
+            let mut c = Command::new("schtasks.exe");
+            c.arg("/Create").arg("/F").arg("/TN").arg(&tname);
+            if a.flag("daily") { c.arg("/SC").arg("DAILY"); } else { c.arg("/SC").arg("ONCE"); }
+            c.arg("/ST").arg(&at);
+            if let Some(d) = a.opt_str("date") { c.arg("/SD").arg(d); }
+            c.arg("/TR").arg(&cmd);
+            let o = c.output().map_err(|e| format!("ff schedule: schtasks failed: {}", e))?;
+            let _ = cx.out.write_all(&o.stdout);
+            let _ = cx.err.write_all(&o.stderr);
+            Ok(o.status.code().unwrap_or(-1))
+        }
+        "del" | "delete" => {
+            if tname.is_empty() { return Err("ff schedule del: need a NAME".to_string()); }
+            let o = Command::new("schtasks.exe").args(["/Delete", "/TN", &tname, "/F"]).output()
+                .map_err(|e| format!("ff schedule: schtasks failed: {}", e))?;
+            let _ = cx.out.write_all(&o.stdout);
+            let _ = cx.err.write_all(&o.stderr);
+            Ok(o.status.code().unwrap_or(-1))
+        }
+        other => Err(format!("ff schedule: unknown action '{}' (list|add|del)", other)),
+    }
+}

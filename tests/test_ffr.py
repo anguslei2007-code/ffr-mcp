@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""ffr integration tests: MCP protocol/schema + filesystem safety + FFI smoke.
+
+Usage: python test_ffr.py <path\\to\\ffr.exe> [path-to-ffr.exe is required
+unless an ffr.exe is on PATH]
+Build first (cargo build --release --target x86_64-pc-windows-msvc) and pass
+the resulting exe path.
+"""
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+EXE = sys.argv[1] if len(sys.argv) > 1 else "ffr.exe"
+TMP = tempfile.mkdtemp(prefix="ff-test-")
+RESULTS = []
+
+
+def check(name, cond, detail=""):
+    RESULTS.append((name, bool(cond), detail))
+    print(("PASS " if cond else "FAIL ") + name + ((" :: " + str(detail)[:200]) if detail and not cond else ""))
+
+
+def run_cli(args, timeout=30, stdin=None):
+    p = subprocess.run([EXE] + args, capture_output=True, timeout=timeout, input=stdin)
+    return p.returncode, p.stdout, p.stderr
+
+
+def run_cli_file(args, timeout=30):
+    """stdout/stderr to files: for `job start`, whose background child inherits pipe handles."""
+    out = os.path.join(TMP, "_out.txt")
+    err = os.path.join(TMP, "_err.txt")
+    with open(out, "wb") as fo, open(err, "wb") as fe:
+        p = subprocess.run([EXE] + args, stdout=fo, stderr=fe, timeout=timeout)
+    return p.returncode, open(out, "rb").read(), open(err, "rb").read()
+
+
+class Mcp:
+    def __init__(self):
+        self.p = subprocess.Popen([EXE, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.q = queue.Queue()
+        self.rid = 0
+        threading.Thread(target=self._rd, daemon=True).start()
+
+    def _rd(self):
+        for line in iter(self.p.stdout.readline, b""):
+            self.q.put(line)
+
+    def send(self, obj):
+        self.p.stdin.write((json.dumps(obj) + "\n").encode())
+        self.p.stdin.flush()
+
+    def _await(self, rid, timeout):
+        dl = time.time() + timeout
+        while time.time() < dl:
+            try:
+                line = self.q.get(timeout=max(0.05, dl - time.time()))
+            except queue.Empty:
+                break
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if r.get("id") == rid:
+                return r
+        raise TimeoutError("no response id=%s" % rid)
+
+    def init(self, ver):
+        self.rid += 1
+        self.send({"jsonrpc": "2.0", "id": self.rid, "method": "initialize",
+                   "params": {"protocolVersion": ver, "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}})
+        r = self._await(self.rid, 10)
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        return r
+
+    def req(self, method, params=None, timeout=10):
+        self.rid += 1
+        m = {"jsonrpc": "2.0", "id": self.rid, "method": method}
+        if params is not None:
+            m["params"] = params
+        self.send(m)
+        return self._await(self.rid, timeout)
+
+    def tool(self, name, args, timeout=15):
+        r = self.req("tools/call", {"name": name, "arguments": args}, timeout)
+        res = r["result"]
+        return res["content"][0]["text"], bool(res.get("isError"))
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.p.kill()
+        except Exception:
+            pass
+
+
+def main():
+    # ---------- basic ----------
+    rc, out, err = run_cli(["--version"])
+    check("version", rc == 0 and out.strip().startswith(b"ff 3."), out)
+
+    # ---------- MCP: protocol negotiation ----------
+    m = Mcp()
+    r = m.init("9999-01-01")
+    ver = r["result"].get("protocolVersion")
+    check("mcp init unknown version not echoed", ver == "2025-03-26", ver)
+    r = m.req("tools/list")
+    tools = r["result"]["tools"]
+    names = [t["name"] for t in tools]
+    check("mcp tools count 36", len(tools) == 36, len(tools))
+    check("mcp has restart", "restart" in names and "batch" in names and "write" in names)
+
+    # write stdin=true must be rejected quickly, not hang the server
+    t0 = time.time()
+    try:
+        text, is_err = m.tool("write", {"path": os.path.join(TMP, "w.txt"), "stdin": True}, timeout=5)
+        check("mcp write stdin rejected", is_err and "not available over MCP" in text and not os.path.exists(os.path.join(TMP, "w.txt")), text)
+    except TimeoutError:
+        check("mcp write stdin rejected", False, "hung >5s")
+    check("mcp server still responsive after reject", time.time() - t0 < 3)
+
+    text, is_err = m.tool("run", {"cmd": ["cmd", "/c", "echo", "x"], "shell": "cmd", "stdin": "-"})
+    check("mcp run stdin '-' rejected", is_err and "not available over MCP" in text, text[:120])
+
+    # batch returns {"results": [...]}
+    text, is_err = m.tool("batch", {"calls": [{"tool": "sysinfo", "args": {}}]})
+    doc = json.loads(text)
+    check("mcp batch shape {results:[...]}", (not is_err) and isinstance(doc, dict) and isinstance(doc.get("results"), list) and doc["results"][0]["tool"] == "sysinfo", text[:80])
+    m.close()
+
+    # init with a supported version echoes it
+    m = Mcp()
+    r = m.init("2025-03-26")
+    check("mcp init supported version echoed", r["result"].get("protocolVersion") == "2025-03-26", r)
+    m.close()
+
+    # ---------- MCP: index exclude string is one glob, not chars ----------
+    # (exclude prunes DIRECTORIES only: README "剪枝"; use subdirs to test)
+    d = os.path.join(TMP, "idx")
+    os.makedirs(os.path.join(d, "subdir"), exist_ok=True)
+    os.makedirs(os.path.join(d, "keepdir"), exist_ok=True)
+    open(os.path.join(d, "subdir", "x.txt"), "w").write("x")
+    open(os.path.join(d, "keepdir", "y.txt"), "w").write("y")
+    db = os.path.join(TMP, "idx.sqlite")
+    m = Mcp()
+    m.init("2025-03-26")
+    text, is_err = m.tool("index", {"path": d, "db": db, "exclude": "sub*"})
+    m.close()
+    rc, out, _ = run_cli(["query", db, "SELECT path FROM entries ORDER BY path"])
+    paths = out.decode("utf-8", "replace")
+    check("index exclude string is a glob", (not is_err) and ("subdir" not in paths) and ("keepdir" in paths), (text[:80], paths[:200]))
+
+    # ---------- numeric validation: no crash ----------
+    rc, out, err = run_cli(["watch", TMP, "--seconds", "1e308"])
+    check("watch --seconds 1e308 -> ordinary error", rc == 1 and b"seconds" in err, (rc, err[:120]))
+    rc, out, err = run_cli(["watch", TMP, "--seconds", "-5"])
+    check("watch --seconds -5 -> error", rc == 1, rc)
+    rc, out, err = run_cli(["du", TMP, "--budget", "1e308"])
+    check("du --budget 1e308 -> ordinary error", rc == 1 and b"budget" in err, (rc, err[:120]))
+    rc, out, err = run_cli(["report", TMP, "--budget", "-1"])
+    check("report --budget -1 -> error", rc == 1, rc)
+    rc, out, err = run_cli(["du", TMP, "--budget", "0.001", "--json", "--state", os.path.join(TMP, "du.state")])
+    check("du --budget tiny still works", rc == 0 and out.startswith(b"{"), (rc, err[:120]))
+
+    # ---------- write patch: binary safe ----------
+    f = os.path.join(TMP, "bin.dat")
+    open(f, "wb").write(bytes([0xFF, 0xFE, 0x41, 0x20, 0x42]))
+    rc, out, err = run_cli(["write", f, "--old", "A", "--new", "Z"])
+    data = open(f, "rb").read()
+    check("write patch binary-safe", rc == 0 and data == bytes([0xFF, 0xFE, 0x5A, 0x20, 0x42]), (rc, data.hex()))
+    ft = os.path.join(TMP, "t.txt")
+    open(ft, "w").write("hello world world")
+    rc, out, err = run_cli(["write", ft, "--old", "world", "--new", "ff"])
+    check("write patch text first-only", rc == 0 and open(ft).read() == "hello ff world", open(ft).read())
+    rc, out, err = run_cli(["write", ft, "--old", "ff", "--new", "WW", "--all"])
+    check("write patch --all", rc == 0 and open(ft).read() == "hello WW world", open(ft).read())
+
+    # ---------- mv: no silent overwrite; --force ----------
+    s = os.path.join(TMP, "src.txt")
+    t = os.path.join(TMP, "dst.txt")
+    open(s, "w").write("SOURCE")
+    open(t, "w").write("DEST")
+    rc, out, err = run_cli(["mv", s, t])
+    check("mv refuses existing dst", rc != 0 and b"destination exists" in err and open(s).read() == "SOURCE" and open(t).read() == "DEST", (rc, err[:100]))
+    rc, out, err = run_cli(["mv", s, t, "--force"])
+    check("mv --force overwrites", rc == 0 and open(t).read() == "SOURCE" and not os.path.exists(s), (rc, err[:120]))
+
+    # ---------- cp: refuse copying dir into itself ----------
+    a = os.path.join(TMP, "a")
+    os.makedirs(os.path.join(a, "inner"), exist_ok=True)
+    open(os.path.join(a, "inner", "f.txt"), "w").write("1")
+    rc, out, err = run_cli(["cp", "-r", a, os.path.join(a, "sub")])
+    check("cp refuses dst inside src", rc != 0 and b"into itself" in err and not os.path.exists(os.path.join(a, "sub")), (rc, err[:120]))
+    ok2 = os.path.join(TMP, "acopy")
+    rc, out, err = run_cli(["cp", "-r", a, ok2])
+    check("cp -r normal still works", rc == 0 and os.path.exists(os.path.join(ok2, "inner", "f.txt")), (rc, err[:120]))
+
+    # ---------- jobs: creation-time guard + streaming logs ----------
+    rc, out, err = run_cli_file(["job", "start", "--", "python", "-c", "import time; time.sleep(30)"])
+    jid = out.decode("utf-8", "replace").split()[1] if rc == 0 else ""
+    time.sleep(0.4)
+    rc, out, err = run_cli(["job", "list", "--json"])
+    jobs = json.loads(out) if rc == 0 and out.strip() else []
+    j = [x for x in jobs if x.get("id") == jid]
+    check("job start/list alive", bool(j) and j[0].get("alive") is True and j[0].get("created", 0) > 0, (jid, out[:200]))
+    if j:
+        # tamper creation time -> must be treated as dead; stop must NOT kill the live pid
+        mf = os.path.join(tempfile.gettempdir(), "ffjobs", jid, "meta.json")
+        mt = json.load(open(mf, encoding="utf-8"))
+        pid = mt["pid"]
+        mt["created"] = mt["created"] + 1
+        open(mf, "w", encoding="utf-8").write(json.dumps(mt))
+        rc, out, err = run_cli(["job", "list", "--json"])
+        jobs2 = json.loads(out)
+        alive2 = [x for x in jobs2 if x.get("id") == jid][0].get("alive")
+        check("job stale-created reported not alive", alive2 is False, alive2)
+        rc, out, err = run_cli(["job", "stop", jid])
+        check("job stop skips reused pid", b"not running" in out, out[:80])
+        tl = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid], capture_output=True).stdout
+        check("job tampered pid untouched", str(pid).encode() in tl, pid)
+        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
+    # normal stop works
+    rc, out, err = run_cli_file(["job", "start", "--", "python", "-c", "import time; time.sleep(30)"])
+    jid2 = out.decode("utf-8", "replace").split()[1] if rc == 0 else ""
+    time.sleep(0.4)
+    rc, out, err = run_cli(["job", "stop", jid2])
+    check("job stop kills own job", b"killed" in out, out[:80])
+
+    rc, out, err = run_cli_file(["job", "start", "--", "python", "-c", "print('L1');print('L2');print('L3')"])
+    jid3 = out.decode("utf-8", "replace").split()[1] if rc == 0 else ""
+    time.sleep(0.8)
+    rc, out, err = run_cli(["job", "logs", jid3, "--tail", "2"])
+    check("job logs --tail 2", rc == 0 and out == b"L2\nL3\n", out[:80])
+    rc, out, err = run_cli(["job", "logs", jid3])
+    check("job logs full stream", rc == 0 and out.replace(b"\r\n", b"\n") == b"L1\nL2\nL3\n", out[:80])
+
+    # ---------- fetch hardening ----------
+    m = Mcp()
+    m.init("2025-03-26")
+    text, is_err = m.tool("fetch", {"url": "file:///C:/Windows/win.ini"})
+    check("fetch rejects non-http scheme", is_err and "http" in text.lower(), text[:120])
+    text, is_err = m.tool("fetch", {"url": "-o/tmp/x"})
+    check("fetch rejects option-looking url", is_err, text[:120])
+    m.close()
+
+    # ---------- run timeout kills the tree ----------
+    t0 = time.time()
+    rc, out, err = run_cli(["run", "--shell", "cmd", "--timeout", "0.6", "ping -n 20 127.0.0.1"], timeout=15)
+    el = time.time() - t0
+    check("run timeout kills tree fast", rc == 124 and el < 4.0, (rc, round(el, 2)))
+
+    # ---------- FFI smoke ----------
+    rc, out, err = run_cli(["sysinfo", "--json"])
+    check("ffi sysinfo", rc == 0 and b'"host"' in out, rc)
+    rc, out, err = run_cli(["svc", "--filter", "Spooler"])
+    check("ffi svc", rc == 0 and b"Spooler" in out, rc)
+    rc, out, err = run_cli(["net", "--listen", "--json"])
+    check("ffi net", rc == 0 and b'"items"' in out, rc)
+    rc, out, err = run_cli(["eventlog", "--max", "2", "--json"])
+    check("ffi eventlog", rc == 0 and out.startswith(b"{"), rc)
+    rc, out, err = run_cli(["handles", EXE])
+    check("ffi handles", rc == 0 and len(out) > 0, rc)
+    rc, out, err = run_cli(["reg", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "--value", "CurrentBuild"])
+    check("ffi reg", rc == 0, (rc, out[:80]))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
+    bad = [r for r in RESULTS if not r[1]]
+    print("=" * 50)
+    print("TOTAL %d  PASS %d  FAIL %d" % (len(RESULTS), len(RESULTS) - len(bad), len(bad)))
+    sys.exit(1 if bad else 0)

@@ -1,0 +1,16 @@
+# Windows MSVC build: delay-load the host-only DLLs so `--version`/ls/grep etc
+# don't pay for loading 8 extra DLLs and their imports at process start
+# (startup 17.3 -> 10.7 ms measured 2026-12-26; behavior unchanged, the DLL
+# loads on first use). delayimp.lib supplies the delay-load helper.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+  "-C", "link-arg=/DELAYLOAD:SHELL32.dll",
+  "-C", "link-arg=/DELAYLOAD:wevtapi.dll",
+  "-C", "link-arg=/DELAYLOAD:ADVAPI32.dll",
+  "-C", "link-arg=/DELAYLOAD:IPHLPAPI.dll",
+  "-C", "link-arg=/DELAYLOAD:USER32.dll",
+  "-C", "link-arg=/DELAYLOAD:RstrtMgr.dll",
+  "-C", "link-arg=/DELAYLOAD:GDI32.dll",
+  "-C", "link-arg=/DELAYLOAD:bcryptprimitives.dll",
+  "-C", "link-arg=delayimp.lib",
+]

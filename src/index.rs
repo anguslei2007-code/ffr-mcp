@@ -1,0 +1,793 @@
+// index.rs — SQLite index: index / diff / query / --db variants of du, big, recent, find
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+
+use rusqlite::{params, Connection};
+use serde_json::Value;
+
+use crate::du::{rollup, Pair};
+use crate::fsops::{
+    abspath_str, basename_str, classify_entry, dirname_str, Glob,
+};
+use crate::util::{
+    emit_rows, file_row, fmt_of, human, jnum_f, jnum_i, jnum_u, now_f, now_tstr, obj, parse_since,
+    py_fstr, py_json, render_file_rows, round2, tstr, vs_owned, Args, CmdResult, Ctx, VERSION_PY,
+};
+
+const SCHEMA_ENTRIES: &str =
+    "CREATE TABLE entries(path TEXT PRIMARY KEY, kind INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL) WITHOUT ROWID";
+const SCHEMA_META: &str = "CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)";
+
+fn open_ro(path: &str) -> Result<Connection, String> {
+    let ap = abspath_str(path);
+    if !std::path::Path::new(&ap).exists() {
+        return Err(format!("ff: index not found: {}", ap));
+    }
+    let conn = Connection::open(&ap).map_err(|e| format!("ff: {}", e))?;
+    conn.execute_batch("PRAGMA query_only=ON").map_err(|e| format!("ff: {}", e))?;
+    Ok(conn)
+}
+
+fn db_meta(conn: &Connection) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT k, v FROM meta") {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(k), Ok(v)) = (r.get::<_, String>(0), r.get::<_, Option<String>>(1)) {
+                    m.insert(k, v.unwrap_or_default());
+                }
+            }
+        }
+    }
+    m
+}
+
+fn isqrt(x: u64) -> usize {
+    let mut r = (x as f64).sqrt() as usize;
+    while (r + 1) * (r + 1) <= x as usize {
+        r += 1;
+    }
+    while r * r > x as usize {
+        r -= 1;
+    }
+    r
+}
+
+pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
+    let root = abspath_str(&a.str("path"));
+    let db = abspath_str(&a.str("db"));
+    let tmp = format!("{}.building", db);
+    for suf in ["", "-journal", "-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{}", tmp, suf));
+    }
+    let conn = Connection::open(&tmp).map_err(|e| format!("ff index: {}", e))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; \
+         PRAGMA cache_size=-131072; PRAGMA locking_mode=EXCLUSIVE;",
+    )
+    .map_err(|e| format!("ff index: {}", e))?;
+    conn.execute_batch(&format!("{}; {}", SCHEMA_ENTRIES, SCHEMA_META)).map_err(|e| format!("ff index: {}", e))?;
+
+    let excl = a.list("exclude");
+    let excl_g: Vec<Glob> = excl.iter().map(|p| Glob::new(p, cfg!(windows))).collect();
+    let excluded = |name: &str| excl_g.iter().any(|g| g.is_match(name));
+
+    let t0 = std::time::Instant::now();
+    let mut errors: i64 = 0;
+    let mut files: i64 = 0;
+    let mut dirs: i64 = 0;
+    let mut total: u64 = 0;
+    let mut batch: Vec<(String, i64, i64, i64)> = Vec::new();
+    let mut stack: Vec<String> = vec![root.clone()];
+    let mut ins = conn
+        .prepare("INSERT OR REPLACE INTO entries VALUES (?,?,?,?)")
+        .map_err(|e| format!("ff index: {}", e))?;
+    conn.execute_batch("BEGIN").map_err(|e| format!("ff index: {}", e))?;
+    while let Some(d) = stack.pop() {
+        let rd = match fs::read_dir(&d) {
+            Ok(r) => r,
+            Err(_) => {
+                errors += 1;
+                continue;
+            }
+        };
+        for ent in rd {
+            let e = match ent {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let k = match classify_entry(&e) {
+                Some(k) => k,
+                None => continue,
+            };
+            let name = e.file_name().to_string_lossy().into_owned();
+            let path = e.path().to_string_lossy().into_owned();
+            if k == 'd' {
+                if excluded(&name) {
+                    continue;
+                }
+                let mt = match e.metadata() {
+                    Ok(m) => crate::fsops::mtime_secs(&m),
+                    Err(_) => 0,
+                };
+                batch.push((path.clone(), 1, 0, mt));
+                dirs += 1;
+                stack.push(path);
+            } else {
+                let md = match e.metadata() {
+                    Ok(m) => m,
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
+                };
+                let sz = md.len();
+                batch.push((path, 0, sz as i64, crate::fsops::mtime_secs(&md)));
+                files += 1;
+                total += sz;
+            }
+            if batch.len() >= 5000 {
+                for (p, kk, s, m) in batch.drain(..) {
+                    ins.execute(params![p, kk, s, m]).map_err(|e| format!("ff index: {}", e))?;
+                }
+                conn.execute_batch("COMMIT").map_err(|e| format!("ff index: {}", e))?;
+                conn.execute_batch("BEGIN").map_err(|e| format!("ff index: {}", e))?;
+            }
+        }
+    }
+    for (p, kk, s, m) in batch.drain(..) {
+        ins.execute(params![p, kk, s, m]).map_err(|e| format!("ff index: {}", e))?;
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    let meta = vec![
+        ("root", root.clone()),
+        ("version", VERSION_PY.to_string()),
+        ("finished", now_tstr()),
+        ("elapsed_s", format!("{:.2}", elapsed)),
+        ("files", files.to_string()),
+        ("dirs", dirs.to_string()),
+        ("bytes", total.to_string()),
+        ("errors", errors.to_string()),
+        ("excludes", excl.join(";")),
+    ];
+    {
+        let mut mi = conn.prepare("INSERT OR REPLACE INTO meta VALUES (?,?)").map_err(|e| format!("ff index: {}", e))?;
+        for (k, v) in &meta {
+            mi.execute(params![k, v]).map_err(|e| format!("ff index: {}", e))?;
+        }
+    }
+    conn.execute_batch("COMMIT").map_err(|e| format!("ff index: {}", e))?;
+    drop(ins);
+    conn.close().map_err(|(_, e)| format!("ff index: {}", e))?;
+    fs::rename(&tmp, &db).map_err(|e| format!("ff index: {}", e))?;
+
+    let doc = obj(vec![
+        ("path", vs_owned(root.clone())),
+        ("db", vs_owned(db.clone())),
+        ("files", jnum_i(files)),
+        ("dirs", jnum_i(dirs)),
+        ("bytes", jnum_u(total)),
+        ("errors", jnum_i(errors)),
+        ("elapsed_s", jnum_f(round2(elapsed))),
+    ]);
+    match fmt_of(a) {
+        "json" => {
+            let _ = writeln!(cx.out, "{}", py_json(&doc));
+        }
+        "jsonl" => {
+            let _ = writeln!(cx.out, "{}", py_json(&doc));
+        }
+        "tsv" => {
+            let _ = writeln!(cx.out, "path\tdb\tfiles\tdirs\tbytes\terrors\telapsed_s");
+            let _ = writeln!(
+                cx.out,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{:.2}",
+                root, db, files, dirs, total, errors, elapsed
+            );
+        }
+        _ => {
+            let _ = writeln!(cx.out, "indexed\t{}\t{}\t{}\t{:.2}s\t{}", files, dirs, total, elapsed, db);
+        }
+    }
+    Ok(0)
+}
+
+// --------------------------------------------------------------------------- //
+// diff
+// --------------------------------------------------------------------------- //
+#[derive(PartialEq, Eq)]
+struct DiffItem {
+    abs_delta: u64,
+    path: String,
+    row: Value,
+}
+impl Ord for DiffItem {
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.abs_delta.cmp(&o.abs_delta).then(self.path.cmp(&o.path))
+    }
+}
+impl PartialOrd for DiffItem {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+struct Ent {
+    path: String,
+    kind: i64,
+    size: i64,
+    mtime: i64,
+}
+
+fn next_ent(rows: &mut rusqlite::Rows) -> Option<Ent> {
+    match rows.next() {
+        Ok(Some(r)) => Some(Ent {
+            path: r.get::<_, String>(0).unwrap_or_default(),
+            kind: r.get::<_, i64>(1).unwrap_or(0),
+            size: r.get::<_, i64>(2).unwrap_or(0),
+            mtime: r.get::<_, i64>(3).unwrap_or(0),
+        }),
+        _ => None,
+    }
+}
+
+pub fn cmd_diff(a: &Args, cx: &mut Ctx) -> CmdResult {
+    let c1 = open_ro(&a.str("old"))?;
+    let c2 = open_ro(&a.str("new"))?;
+    let top = a.int_nz("top", 50).max(0) as usize;
+    let mut s1 = c1
+        .prepare("SELECT path, kind, size, mtime FROM entries ORDER BY path")
+        .map_err(|e| format!("ff: {}", e))?;
+    let mut s2 = c2
+        .prepare("SELECT path, kind, size, mtime FROM entries ORDER BY path")
+        .map_err(|e| format!("ff: {}", e))?;
+    let mut r1 = s1.query([]).map_err(|e| format!("ff: {}", e))?;
+    let mut r2 = s2.query([]).map_err(|e| format!("ff: {}", e))?;
+    let mut e1 = next_ent(&mut r1);
+    let mut e2 = next_ent(&mut r2);
+
+    let mut heap: BinaryHeap<Reverse<DiffItem>> = BinaryHeap::new();
+    let mut cnt: HashMap<&'static str, (i64, i64)> = HashMap::new();
+    for k in ["added", "removed", "grown", "shrunk", "touched"] {
+        cnt.insert(k, (0, 0));
+    }
+    let mut push = |heap: &mut BinaryHeap<Reverse<DiffItem>>, delta: i64, row: Value| {
+        let ad = delta.unsigned_abs();
+        let path = row.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if heap.len() < top {
+            heap.push(Reverse(DiffItem { abs_delta: ad, path, row }));
+        } else if let Some(Reverse(min_i)) = heap.peek() {
+            if ad > min_i.abs_delta {
+                heap.pop();
+                heap.push(Reverse(DiffItem { abs_delta: ad, path, row }));
+            }
+        }
+    };
+
+    loop {
+        if e1.is_none() && e2.is_none() {
+            break;
+        }
+        let take1 = match (&e1, &e2) {
+            (Some(x), Some(y)) => x.path < y.path,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if take1 {
+            let x = e1.take().unwrap();
+            cnt.get_mut("removed").unwrap().0 += 1;
+            cnt.get_mut("removed").unwrap().1 += x.size;
+            push(
+                &mut heap,
+                -x.size,
+                obj(vec![
+                    ("change", vs_owned("removed".to_string())),
+                    ("path", vs_owned(x.path.clone())),
+                    ("old_size", jnum_i(x.size)),
+                    ("new_size", jnum_i(0)),
+                    ("delta", jnum_i(-x.size)),
+                    ("old_time", vs_owned(tstr(x.mtime))),
+                    ("new_time", vs_owned(String::new())),
+                ]),
+            );
+            e1 = next_ent(&mut r1);
+            continue;
+        }
+        let take2 = match (&e1, &e2) {
+            (_, Some(y)) => match &e1 {
+                Some(x) => y.path < x.path,
+                None => true,
+            },
+            _ => false,
+        };
+        if take2 {
+            let y = e2.take().unwrap();
+            cnt.get_mut("added").unwrap().0 += 1;
+            cnt.get_mut("added").unwrap().1 += y.size;
+            push(
+                &mut heap,
+                y.size,
+                obj(vec![
+                    ("change", vs_owned("added".to_string())),
+                    ("path", vs_owned(y.path.clone())),
+                    ("old_size", jnum_i(0)),
+                    ("new_size", jnum_i(y.size)),
+                    ("delta", jnum_i(y.size)),
+                    ("old_time", vs_owned(String::new())),
+                    ("new_time", vs_owned(tstr(y.mtime))),
+                ]),
+            );
+            e2 = next_ent(&mut r2);
+            continue;
+        }
+        // same path
+        let x = e1.take().unwrap();
+        let y = e2.take().unwrap();
+        if x.kind != y.kind {
+            cnt.get_mut("removed").unwrap().0 += 1;
+            cnt.get_mut("removed").unwrap().1 += x.size;
+            cnt.get_mut("added").unwrap().0 += 1;
+            cnt.get_mut("added").unwrap().1 += y.size;
+            push(
+                &mut heap,
+                std::cmp::max(x.size, y.size),
+                obj(vec![
+                    ("change", vs_owned("replaced".to_string())),
+                    ("path", vs_owned(x.path.clone())),
+                    ("old_size", jnum_i(x.size)),
+                    ("new_size", jnum_i(y.size)),
+                    ("delta", jnum_i(y.size - x.size)),
+                    ("old_time", vs_owned(tstr(x.mtime))),
+                    ("new_time", vs_owned(tstr(y.mtime))),
+                ]),
+            );
+        } else if x.size != y.size {
+            let d = y.size - x.size;
+            let name;
+            if d > 0 {
+                cnt.get_mut("grown").unwrap().0 += 1;
+                cnt.get_mut("grown").unwrap().1 += d;
+                name = "grew";
+            } else {
+                cnt.get_mut("shrunk").unwrap().0 += 1;
+                cnt.get_mut("shrunk").unwrap().1 += -d;
+                name = "shrank";
+            }
+            push(
+                &mut heap,
+                d,
+                obj(vec![
+                    ("change", vs_owned(name.to_string())),
+                    ("path", vs_owned(x.path.clone())),
+                    ("old_size", jnum_i(x.size)),
+                    ("new_size", jnum_i(y.size)),
+                    ("delta", jnum_i(d)),
+                    ("old_time", vs_owned(tstr(x.mtime))),
+                    ("new_time", vs_owned(tstr(y.mtime))),
+                ]),
+            );
+        } else if x.mtime != y.mtime {
+            cnt.get_mut("touched").unwrap().0 += 1;
+        }
+        e1 = next_ent(&mut r1);
+        e2 = next_ent(&mut r2);
+    }
+
+    let mut items: Vec<DiffItem> = heap.into_iter().map(|Reverse(it)| it).collect();
+    items.sort_by(|x, y| y.abs_delta.cmp(&x.abs_delta).then(x.path.cmp(&y.path)));
+    let rows: Vec<Value> = items.into_iter().map(|it| it.row).collect();
+
+    let net = cnt["added"].1 + cnt["grown"].1 - cnt["removed"].1 - cnt["shrunk"].1;
+    let summary = obj(vec![
+        ("old", vs_owned(a.str("old"))),
+        ("new", vs_owned(a.str("new"))),
+        ("added", obj(vec![("files", jnum_i(cnt["added"].0)), ("bytes", jnum_i(cnt["added"].1))])),
+        ("removed", obj(vec![("files", jnum_i(cnt["removed"].0)), ("bytes", jnum_i(cnt["removed"].1))])),
+        ("grown", obj(vec![("files", jnum_i(cnt["grown"].0)), ("bytes", jnum_i(cnt["grown"].1))])),
+        ("shrunk", obj(vec![("files", jnum_i(cnt["shrunk"].0)), ("bytes", jnum_i(cnt["shrunk"].1))])),
+        ("touched", obj(vec![("files", jnum_i(cnt["touched"].0))])),
+        ("net_bytes", jnum_i(net)),
+    ]);
+
+    emit_rows(cx.out, a, &rows, Some(&summary), &["change", "delta", "old_size", "new_size", "path"], &mut |w, rows, s| {
+        let s = s.unwrap();
+        let g = |p: &str, k: &str| s.get(p).and_then(|v| v.get(k)).and_then(|v| v.as_i64()).unwrap_or(0);
+        let signed = |x: i64| format!("{:+}", x);
+        let _ = writeln!(w, "net\t{}", signed(s.get("net_bytes").and_then(|v| v.as_i64()).unwrap_or(0)));
+        let _ = writeln!(w, "added\t{}\t{}", g("added", "files"), g("added", "bytes"));
+        let _ = writeln!(w, "removed\t{}\t{}", g("removed", "files"), g("removed", "bytes"));
+        let _ = writeln!(w, "grown\t{}\t{}", g("grown", "files"), g("grown", "bytes"));
+        let _ = writeln!(w, "shrunk\t{}\t{}", g("shrunk", "files"), g("shrunk", "bytes"));
+        let _ = writeln!(w, "touched\t{}", g("touched", "files"));
+        for r in rows {
+            let _ = writeln!(
+                w,
+                "{}\t{}\t{}\t{}\t{}",
+                r.get("change").and_then(|v| v.as_str()).unwrap_or(""),
+                signed(r.get("delta").and_then(|v| v.as_i64()).unwrap_or(0)),
+                r.get("old_size").map(|v| v.to_string()).unwrap_or_default(),
+                r.get("new_size").map(|v| v.to_string()).unwrap_or_default(),
+                r.get("path").and_then(|v| v.as_str()).unwrap_or("")
+            );
+        }
+    });
+    Ok(0)
+}
+
+// --------------------------------------------------------------------------- //
+// query
+// --------------------------------------------------------------------------- //
+fn sql_json(v: rusqlite::types::ValueRef) -> Value {
+    use rusqlite::types::ValueRef;
+    match v {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) => jnum_i(i),
+        ValueRef::Real(f) => jnum_f(f),
+        ValueRef::Text(t) => vs_owned(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(b) => vs_owned(String::from_utf8_lossy(b).into_owned()),
+    }
+}
+
+fn sql_text(v: rusqlite::types::ValueRef) -> String {
+    use rusqlite::types::ValueRef;
+    match v {
+        ValueRef::Null => String::new(),
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(f) => py_fstr(f),
+        ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+        ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+fn sql_err_msg(e: &rusqlite::Error) -> String {
+    // rusqlite appends " in <sql> at offset <n>"; Python sqlite3 shows only the message
+    let s = e.to_string();
+    if let Some(pos) = s.rfind(" at offset ") {
+        let head = &s[..pos];
+        if let Some(p2) = head.rfind(" in ") {
+            return head[..p2].to_string();
+        }
+    }
+    s
+}
+
+pub fn cmd_query(a: &Args, cx: &mut Ctx) -> CmdResult {
+    let conn = open_ro(&a.str("db"))?;
+    let sql = a.str("sql");
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) => return Err(format!("ff query: {}", sql_err_msg(&e))),
+    };
+    let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let limit = a.opt_i("limit").unwrap_or(1000);
+    let mut rows: Vec<Value> = Vec::new();
+    {
+        let mut rs = match stmt.query([]) {
+            Ok(r) => r,
+            Err(e) => return Err(format!("ff query: {}", sql_err_msg(&e))),
+        };
+        let mut i: i64 = 0;
+        loop {
+            if limit != 0 && i >= limit {
+                break;
+            }
+            match rs.next() {
+                Ok(Some(r)) => {
+                    let mut pairs: Vec<(&str, Value)> = Vec::new();
+                    for (ci, c) in cols.iter().enumerate() {
+                        let v = r.get_ref(ci).map(sql_json).unwrap_or(Value::Null);
+                        pairs.push((c.as_str(), v));
+                    }
+                    rows.push(obj(pairs));
+                }
+                Ok(None) => break,
+                Err(e) => return Err(format!("ff query: {}", sql_err_msg(&e))),
+            }
+            i += 1;
+        }
+    }
+    match fmt_of(a) {
+        "json" => {
+            let doc = obj(vec![
+                ("columns", Value::Array(cols.iter().map(|c| vs_owned(c.clone())).collect())),
+                ("items", Value::Array(rows)),
+                ("count", jnum_u(0)),
+            ]);
+            // count must equal number of items
+            let mut d = doc.as_object().unwrap().clone();
+            d.insert("count".into(), jnum_u(d.get("items").and_then(|v| v.as_array()).map(|a| a.len() as u64).unwrap_or(0)));
+            let _ = writeln!(cx.out, "{}", py_json(&Value::Object(d)));
+        }
+        "jsonl" => {
+            for r in &rows {
+                let _ = writeln!(cx.out, "{}", py_json(r));
+            }
+        }
+        _ => {
+            let _ = writeln!(cx.out, "{}", cols.join("\t"));
+            for r in &rows {
+                let cells: Vec<String> = cols
+                    .iter()
+                    .map(|c| match r.get(c.as_str()) {
+                        Some(Value::Null) | None => String::new(),
+                        Some(Value::Bool(b)) => if *b { "True".into() } else { "False".into() },
+                        Some(Value::Number(n)) => n.to_string(),
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => py_json(other),
+                    })
+                    .collect();
+                let _ = writeln!(cx.out, "{}", cells.join("\t"));
+            }
+        }
+    }
+    Ok(0)
+}
+
+// --------------------------------------------------------------------------- //
+// --db variants
+// --------------------------------------------------------------------------- //
+fn count_slashes_back(s: &str) -> usize {
+    s.matches('\\').count()
+}
+fn count_slashes_fwd(s: &str) -> usize {
+    s.matches('/').count()
+}
+
+pub fn db_du(a: &Args, cx: &mut Ctx) -> CmdResult {
+    let conn = open_ro(&a.str("db"))?;
+    let meta = db_meta(&conn);
+    let root = meta.get("root").cloned().unwrap_or_default();
+    let depth = a.int_or("depth", 0).max(0) as usize;
+    let top = a.int_or("top", 30);
+    let is_nt = root.contains('\\') || (root.len() > 1 && root.as_bytes()[1] == b':');
+    let sep_cnt: fn(&str) -> usize = if is_nt { count_slashes_back } else { count_slashes_fwd };
+    let depth_of = |p: &str| -> usize {
+        if p == root {
+            return 0;
+        }
+        let rel: &str = if p.starts_with(&root) { &p[root.len()..] } else { p };
+        let rel = rel.trim_matches(|c| c == '\\' || c == '/');
+        if rel.is_empty() {
+            return 0;
+        }
+        // count only the separator matching sep
+        let c = if is_nt { rel.matches('\\').count() } else { rel.matches('/').count() };
+        c + 1
+    };
+
+    let mut local: indexmap::IndexMap<String, Pair> = indexmap::IndexMap::new();
+    local.insert(root.clone(), (0, 0));
+    {
+        let mut stmt = conn.prepare("SELECT path, kind, size FROM entries").map_err(|e| format!("ff: {}", e))?;
+        let mut rs = stmt.query([]).map_err(|e| format!("ff: {}", e))?;
+        while let Ok(Some(r)) = rs.next() {
+            let path: String = r.get(0).unwrap_or_default();
+            let kind: i64 = r.get(1).unwrap_or(0);
+            let size: i64 = r.get(2).unwrap_or(0);
+            if kind == 1 {
+                local.entry(path).or_insert((0, 0));
+                continue;
+            }
+            let parent = dirname_str(&path);
+            let e = local.entry(parent).or_insert((0, 0));
+            e.0 += size.max(0) as u64;
+            e.1 += 1;
+        }
+    }
+    let rolled = rollup(&local);
+    let (rb, rf) = rolled.get(&root).copied().unwrap_or((0, 0));
+    let mut rows: Vec<Value> = vec![obj(vec![
+        ("path", vs_owned(root.clone())),
+        ("bytes", jnum_u(rb)),
+        ("files", jnum_u(rf)),
+        ("size_h", vs_owned(human(rb))),
+    ])];
+    if depth >= 1 {
+        let mut sub: Vec<(&String, &Pair)> =
+            rolled.iter().filter(|(k, _)| *k != &root && depth_of(k) <= depth).collect();
+        sub.sort_by(|x, y| y.1 .0.cmp(&x.1 .0));
+        if top > 0 {
+            sub.truncate(top as usize);
+        }
+        for (k, v) in sub {
+            rows.push(obj(vec![
+                ("path", vs_owned(k.clone())),
+                ("bytes", jnum_u(v.0)),
+                ("files", jnum_u(v.1)),
+                ("size_h", vs_owned(human(v.0))),
+            ]));
+        }
+    }
+    let summary = obj(vec![
+        ("path", vs_owned(root.clone())),
+        ("bytes", jnum_u(rb)),
+        ("files", jnum_u(rf)),
+        ("db", vs_owned(a.str("db"))),
+        ("status", vs_owned("index".to_string())),
+    ]);
+    let _ = sep_cnt;
+    emit_rows(cx.out, a, &rows, Some(&summary), &["path", "bytes", "files"], &mut |w, rows, _| {
+        if let Some(r0) = rows.first() {
+            let _ = writeln!(
+                w,
+                "{}\t{}\t{}",
+                r0.get("bytes").map(|v| v.to_string()).unwrap_or_default(),
+                r0.get("files").map(|v| v.to_string()).unwrap_or_default(),
+                r0.get("path").and_then(|v| v.as_str()).unwrap_or("")
+            );
+        }
+        for r in &rows[1..] {
+            let p = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let rel = if p.starts_with(&root) {
+                crate::fsops::relpath_str(p, &root)
+            } else {
+                p.to_string()
+            };
+            let _ = writeln!(
+                w,
+                "{}\t{}\t{}",
+                r.get("bytes").map(|v| v.to_string()).unwrap_or_default(),
+                r.get("files").map(|v| v.to_string()).unwrap_or_default(),
+                rel
+            );
+        }
+    });
+    Ok(0)
+}
+
+pub fn db_big(a: &Args, cx: &mut Ctx) -> CmdResult {
+    let conn = open_ro(&a.str("db"))?;
+    let top = a.int_nz("top", 30);
+    let hours = a.float_nz("hours");
+    let mut rows: Vec<Value> = Vec::new();
+    let sql = if hours.is_some() {
+        "SELECT path, size, mtime FROM entries WHERE kind=0 AND mtime >= ? ORDER BY size DESC LIMIT ?"
+    } else {
+        "SELECT path, size, mtime FROM entries WHERE kind=0 ORDER BY size DESC LIMIT ?"
+    };
+    let mut stmt = conn.prepare(sql).map_err(|e| format!("ff: {}", e))?;
+    let cutoff: i64 = (now_f() - hours.unwrap_or(0.0) * 3600.0) as i64;
+    let mapper = |r: &rusqlite::Row| -> rusqlite::Result<(String, i64, i64)> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    };
+    let mut rs = if let Some(_) = hours {
+        stmt.query(params![cutoff, top]).map_err(|e| format!("ff: {}", e))?
+    } else {
+        stmt.query(params![top]).map_err(|e| format!("ff: {}", e))?
+    };
+    while let Ok(Some(x)) = rs.next() {
+        if let Ok((p, s, m)) = mapper(x) {
+            rows.push(file_row(&p, s.max(0) as u64, m));
+        }
+    }
+    let summary = obj(vec![("db", vs_owned(a.str("db"))), ("status", vs_owned("index".to_string()))]);
+    emit_rows(cx.out, a, &rows, Some(&summary), &["path", "size", "time"], &mut |w, rows, s| {
+        render_file_rows(w, rows, s)
+    });
+    Ok(0)
+}
+
+pub fn db_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
+    let conn = open_ro(&a.str("db"))?;
+    let top = a.int_nz("top", 100);
+    let since = a.opt_str("since").filter(|s| !s.is_empty());
+    let hours = a.opt_f("hours").unwrap_or(24.0);
+    let cutoff: f64 = match since {
+        Some(s) => parse_since(&s)?,
+        None => now_f() - (if hours != 0.0 { hours } else { 24.0 }) * 3600.0,
+    };
+    let minb: i64 = (a.opt_f("min_size").unwrap_or(0.0) * 1048576.0) as i64;
+    let mut rows: Vec<Value> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT path, size, mtime FROM entries WHERE kind=0 AND mtime >= ? AND size >= ? ORDER BY mtime DESC LIMIT ?")
+            .map_err(|e| format!("ff: {}", e))?;
+        let mut rs = stmt.query(params![cutoff as i64, minb, top]).map_err(|e| format!("ff: {}", e))?;
+        while let Ok(Some(x)) = rs.next() {
+            let p: String = x.get(0).unwrap_or_default();
+            let s: i64 = x.get(1).unwrap_or(0);
+            let m: i64 = x.get(2).unwrap_or(0);
+            rows.push(file_row(&p, s.max(0) as u64, m));
+        }
+    }
+    let summary = obj(vec![("db", vs_owned(a.str("db"))), ("status", vs_owned("index".to_string()))]);
+    emit_rows(cx.out, a, &rows, Some(&summary), &["path", "size", "time"], &mut |w, rows, s| {
+        render_file_rows(w, rows, s)
+    });
+    Ok(if rows.is_empty() { 3 } else { 0 })
+}
+
+pub fn db_find(a: &Args, cx: &mut Ctx) -> CmdResult {
+    let conn = open_ro(&a.str("db"))?;
+    let meta = db_meta(&conn);
+    let root = meta.get("root").cloned().unwrap_or_default();
+    let _ = root;
+    let limit = a.opt_i("limit").unwrap_or(200);
+    let min_size = a.opt_f("min_size").unwrap_or(0.0);
+    let max_size = a.opt_f("max_size").unwrap_or(0.0);
+    let days = a.opt_f("days").filter(|d| *d != 0.0);
+    let ftype = a.opt_str("ftype").filter(|s| !s.is_empty());
+    let name = a.opt_str("name").filter(|s| !s.is_empty());
+    let detail = a.flag("detail");
+    let minb = (min_size * 1048576.0) as i64;
+    let maxb: Option<i64> = if max_size != 0.0 { Some((max_size * 1048576.0) as i64) } else { None };
+    let cutoff: Option<f64> = days.map(|d| now_f() - d * 86400.0);
+    let matcher = name.as_ref().map(|p| Glob::new(p, cfg!(windows)));
+
+    let mut rows: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    {
+        let mut stmt = conn
+            .prepare("SELECT path, kind, size, mtime FROM entries ORDER BY path")
+            .map_err(|e| format!("ff: {}", e))?;
+        let mut rs = stmt.query([]).map_err(|e| format!("ff: {}", e))?;
+        while let Ok(Some(x)) = rs.next() {
+            let path: String = x.get(0).unwrap_or_default();
+            let kind: i64 = x.get(1).unwrap_or(0);
+            let size: i64 = x.get(2).unwrap_or(0);
+            let mtime: i64 = x.get(3).unwrap_or(0);
+            let k = if kind == 1 { "d" } else { "f" };
+            if let Some(ft) = &ftype {
+                if ft != k {
+                    continue;
+                }
+            }
+            if let Some(g) = &matcher {
+                if !g.is_match(&basename_str(&path)) {
+                    continue;
+                }
+            }
+            if k == "f" {
+                if min_size != 0.0 && size < minb {
+                    continue;
+                }
+                if let Some(mb) = maxb {
+                    if size > mb {
+                        continue;
+                    }
+                }
+            }
+            if let Some(c) = cutoff {
+                if (mtime as f64) < c {
+                    continue;
+                }
+            }
+            let mut pairs: Vec<(&str, Value)> = vec![
+                ("path", vs_owned(path.clone())),
+                ("kind", vs_owned(k.to_string())),
+            ];
+            if detail {
+                pairs.push(("size", jnum_i(size)));
+                pairs.push(("mtime", jnum_i(mtime)));
+                pairs.push(("time", vs_owned(tstr(mtime))));
+            }
+            rows.push(obj(pairs));
+            if limit != 0 && rows.len() as i64 >= limit {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    let _ = HashSet::<i32>::new();
+    let summary = obj(vec![
+        ("db", vs_owned(a.str("db"))),
+        ("status", vs_owned("index".to_string())),
+        ("truncated", Value::Bool(truncated)),
+    ]);
+    emit_rows(cx.out, a, &rows, Some(&summary), &["path", "kind", "size", "time"], &mut move |w, rows, _| {
+        for r in rows {
+            let path = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if detail {
+                let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("f");
+                let size = r.get("size").map(|v| v.to_string()).unwrap_or_default();
+                let time = r.get("time").and_then(|v| v.as_str()).unwrap_or("");
+                let _ = writeln!(w, "{}\t{}\t{}\t{}", kind, size, time, path);
+            } else {
+                let _ = writeln!(w, "{}", path);
+            }
+        }
+    });
+    Ok(if rows.is_empty() { 3 } else { 0 })
+}

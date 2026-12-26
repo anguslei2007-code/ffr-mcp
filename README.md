@@ -1,0 +1,205 @@
+# ffr — a fast file helper & host-side MCP server
+
+`ffr` is a single-binary Rust tool for AI agents (and humans) on Windows. One ~4 MB exe, ~10 ms startup, three faces:
+
+- **MCP server over stdio** — `ffr.exe mcp` exposes **36 tools**: 14 read-only file/search tools plus 22 host-side tools that act outside the agent sandbox (run processes, edit files, read the registry / services / event log / TCP endpoints, take screenshots, manage background jobs, restart apps, …).
+- **CLI** with the same commands — `ffr.exe grep ERROR C:\logs --ignore-case`.
+- **One-shot caller** — `ffr.exe call TOOL '{json}'`.
+
+Everything is native Windows API (no Python/Electron runtime). It is a Rust rewrite of the `ff` Python tool.
+
+## Why ffr
+
+- **Fast**: ~10 ms process startup (faster than `findstr`), streaming `grep` that beats `findstr` on big logs and on thousands of small files, `report` in a single pass instead of five scans.
+- **One binary, zero runtime**: native Win32 APIs throughout (ReadDirectoryChangesW, NTFS USN journal, Restart Manager, wevtapi, IP Helper, Shell/COM-free activations …) — no Python/Node/Electron stack.
+- **36 tools in one MCP server**: everything an agent needs beyond the sandbox — files & search, SQLite snapshots (`index`/`diff`/`query`), process execution, registry, services, TCP table, event log, windows, clipboard, screenshots, scheduled tasks, background jobs, app restart.
+- **Built for huge trees**: `--budget/--state` pause+resume, timeouts, per-file streaming (no whole-file loads), capped output, reverse-chunk log tails.
+- **Agent-friendly output**: bare TAB rows by default, `--json`/`--jsonl`/`--tsv` + `--fields`, stable exit codes (`0` ok / `1` error / `3` no match), `batch` to pack several calls into one round trip.
+
+## Requirements
+
+- **Windows 10/11 x64** (primary target). The CLI file/search tools also compile on Unix; host-side tools are Windows-only and answer "Windows only" elsewhere.
+- **Build**: Rust stable (tested with 1.98) and the MSVC linker (VS 2022 Build Tools) for the `x86_64-pc-windows-msvc` target.
+- **Tests**: Python 3.8+.
+
+## Build
+
+```powershell
+cargo build --release --target x86_64-pc-windows-msvc
+# -> target\x86_64-pc-windows-msvc\release\ffr.exe
+```
+
+`.cargo/config.toml` adds MSVC `/DELAYLOAD` linker args for 8 host-only DLLs (`SHELL32`, `wevtapi`, `ADVAPI32`, `IPHLPAPI`, `USER32`, `RstrtMgr`, `GDI32`, `bcryptprimitives` + `delayimp.lib`): they are loaded on first use, cutting process startup from ~17 ms to ~10 ms with no behaviour change. Delete that file if you prefer plain linking.
+
+## One-click deploy (Windows)
+
+From a clone of this repo (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+The script will:
+
+1. build `ffr.exe` with cargo if needed (or reuse an existing binary / the installed copy),
+2. install it to `%LOCALAPPDATA%\Programs\ffr\ffr.exe` and add that folder to the user PATH,
+3. register the `ff` MCP server in Claude Desktop's `claude_desktop_config.json` and Codex's `~/.codex/config.toml` (each existing file is backed up as `*.bak-<timestamp>`; other MCP servers are left untouched).
+
+Then restart Claude Desktop / Codex to load the server.
+
+Options: `-Exe <path>` (use this binary), `-NoBuild`, `-SkipClaude`, `-SkipCodex`, `-SkipPath`, `-InstallDir <dir>`, `-ClaudeConfig <file>`, `-CodexConfig <file>`.
+
+### Deploy prompt (paste to your AI agent)
+
+If your agent can run shell commands, just give it this prompt:
+
+```text
+Deploy the ffr MCP server on this Windows machine.
+1. If you have the ffr repo checked out, cd into it; if not, ask me for the local path (or clone it).
+2. Build if needed: cargo build --release --target x86_64-pc-windows-msvc
+   (if cargo is missing, stop and tell me to install Rust from https://rustup.rs plus VS Build Tools first).
+3. Run: powershell -ExecutionPolicy Bypass -File .\install.ps1
+   It installs to %LOCALAPPDATA%\Programs\ffr\ffr.exe, adds it to PATH, and merges the "ff" server
+   into Claude Desktop's claude_desktop_config.json and ~\.codex\config.toml (existing files are
+   backed up first; do not remove or modify other MCP servers).
+4. Verify the install output shows "ffr 3.3-rust" (run: & "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version),
+   and that the configs contain mcpServers.ff / [mcp_servers.ff] with command ...\ffr.exe, args ["mcp"].
+5. When done, tell me to fully quit and restart Claude Desktop / Codex, then confirm the ff MCP server
+   connected with 36 tools (a quick ls of any folder is enough to test).
+```
+
+## Use as an MCP server
+
+`ffr.exe mcp` speaks MCP over stdio (newline-delimited JSON-RPC 2.0). `initialize` negotiates one of the supported protocol versions (`2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`; anything else gets `2025-03-26`). Tools are served via `tools/list` / `tools/call`.
+
+Claude Desktop (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "ff": { "command": "C:\\path\\to\\ffr.exe", "args": ["mcp"] }
+  }
+}
+```
+
+Codex / other TOML-config clients:
+
+```toml
+[mcp_servers.ff]
+command = "ffr.exe"
+args = ["mcp"]
+```
+
+## CLI cheat sheet
+
+```powershell
+ffr --version
+ffr ls C:\some\dir --long --sort size
+ffr report D:\data --json
+ffr find D:\data --name "*.log" --detail
+ffr grep ERROR C:\logs --ignore-case --max 50
+ffr read C:\logs\app.log --tail 200 -n
+ffr index C:\Users --db C:\idx.sqlite --exclude node_modules --exclude .git
+ffr du C:\Users --db C:\idx.sqlite -d 2
+ffr diff C:\old.sqlite C:\new.sqlite --top 30
+ffr query C:\idx.sqlite "SELECT path,size FROM entries WHERE kind=0 ORDER BY size DESC LIMIT 20"
+ffr run --shell cmd --timeout 30 -- "dir C:\"
+ffr job start -- python -m http.server 8000
+ffr restart notepad
+ffr call report '{"path":"D:\\data","budget":20}'
+ffr tools
+```
+
+Output conventions: default is bare TAB-separated rows (no headers); `--json`, `--jsonl`, `--tsv` (+ `--fields a,b,c`) where sensible. Exit codes: `0` success, `1` error, `3` no match (find / grep / recent). Long scans accept `--budget SECONDS --state FILE` to pause and resume later.
+
+## Performance highlights
+
+![ffr vs native Windows tools — speed-up chart (chart labels: 提速倍数 = speed-up = baseline ÷ ffr, log scale)](docs/benchmark.png)
+
+Selected results from the development benchmarks (median wall-clock, Windows 11 x64, AMD Ryzen 9 8940HX 16C/32T; baselines are the built-in Windows tools measured on the same machine in the same session; numbers vary by machine/workload; speed-up = baseline ÷ ffr):
+
+| Task | ffr | Baseline | Speed-up |
+|---|---:|---:|---:|
+| `sysinfo` (system overview) | 16.5 ms | PowerShell 3802.8 ms | **230×** |
+| `read --tail` large file | 12.4 ms | PowerShell 510.6 ms | **41.1×** |
+| `eventlog --messages` (log message parsing) | 16.9 ms | PowerShell 382.5 ms | **22.6×** |
+| `read --head` large file | 13.0 ms | PowerShell 274.0 ms | **21.1×** |
+| `svc --filter` (service filter) | 12.7 ms | PowerShell 243.6 ms | **19.2×** |
+| `grep` 22 MB, regex `-i` | 21.6 ms | findstr 269.4 ms | **12.5×** |
+| `ls` (directory enumeration) | 12.8 ms | cmd dir 29.2 ms | **2.28×** |
+| `net --listen` (TCP endpoint enumeration) | 11.4 ms | netstat 21.9 ms | **1.92×** |
+| `grep` 22 MB, literal | 26.8 ms | findstr 49.6 ms | **1.85×** |
+| `du` (recursive size) | 14.8 ms | robocopy 26.9 ms | **1.82×** |
+| `find` (recursive search) | 17.4 ms | cmd dir /s 28.4 ms | **1.63×** |
+| `grep` 30 log files | 11.4 ms | findstr 17.9 ms | **1.57×** |
+
+Process startup is ~10 ms (`--version`) — faster than `findstr` with no arguments (13.2 ms) and 30×+ faster than PowerShell.
+
+## Tools (36)
+
+### File & search — read-only (14)
+
+| Tool | What it does |
+|---|---|
+| `ls` | List a directory (names + kinds; `long` adds size/mtime; `sort name\|size\|time`, `reverse`, `limit`). No stat by default. |
+| `stat` | Size/mtime/existence of one or more paths. |
+| `du` | Recursive directory size (bytes + file count); `depth`, `top`, `db` (use an index), `budget`/`state`. |
+| `report` | One-pass health report of a tree: totals, top dirs, biggest files, recent files, age histogram. |
+| `big` | Largest files under a tree (optional `hours` recency filter). |
+| `recent` | Files modified within the last N hours / since a date. |
+| `find` | Find files/dirs by name glob, size, age; `detail` gives stat rows. |
+| `grep` | Regex/literal search in files → `path:line:text`. `ignore_case`, `files_only`, `max`, `binary` (byte offset + printable snippet), `max_file_size_mb` (0 = unlimited; >32 MB files are streamed). |
+| `read` | Print lines of a file: `head` / `tail` (seeks for large files) / `start`+`lines` / `all`; `number` adds line numbers. |
+| `index` | Scan a tree once into a SQLite snapshot (`db`); `exclude` prunes directories (repeatable glob). |
+| `diff` | Compare two index snapshots: added / removed / grew / shrank. |
+| `query` | Read-only SQL on an index. Tables: `entries(path, kind, size, mtime)`, `meta(k, v)`. |
+| `watch` | Windows: `ReadDirectoryChangesW` for N seconds; lists files that grew. |
+| `usn` | Windows (admin): NTFS USN journal changes since a time, resolved to full paths. |
+
+### Host-side actions (22)
+
+| Tool | What it does |
+|---|---|
+| `run` | Run a host process and capture stdout/stderr/exit code. `shell` none\|sh\|bash\|cmd\|ps\|pwsh, `cwd`, `timeout` (kills the whole process tree on Windows), `stdin` (string) / `stdin_file`, `env` (`KEY=VALUE`), `max_bytes` per stream, `elevate` (UAC), `json`. |
+| `write` | Write / append / patch a file. Content: `text` or `stdin_file`; `append`, `mkdirs`. Patch: `old` + `new` (+ `all`), **byte-exact** (binary safe). `dry_run`. |
+| `cp` | Copy files/directories: `paths=[SRC..., DST]`, `recursive`, `dry_run`. Refuses to copy a directory into itself. |
+| `mv` | Move/rename: `paths=[SRC..., DST]`. Refuses to overwrite an existing destination unless `force=true`; copy+delete fallback only on a real cross-volume error. `dry_run`. |
+| `rm` | Delete files/directories: `recursive`, `trash` (Recycle Bin), `dry_run`. |
+| `mkdir` | Create directories: `parents`, `dry_run`. |
+| `touch` | Create empty files or bump mtime. |
+| `reg` | Read the registry: key like `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run`; `value`, `max`. |
+| `eventlog` | Read the Windows Event Log: `log`, `max`, `level`, `event_id`, `since`, `messages`. |
+| `svc` | List Windows services (name, state, start, pid, display; `filter`, `state`, `running`) or startup items (`startup`). |
+| `net` | TCP listeners + connections with owning process (IPv4 and IPv6; `listen`, `pid`). |
+| `sysinfo` | Host summary: hostname, CPU, memory, disks, screen size, uptime, pid, elevation. |
+| `handles` | Which processes hold a file/dir open (Restart Manager). |
+| `windows` | Top-level windows: hwnd, pid, process, title, class, visible, rect; `all`, `filter`. |
+| `clip` | Read clipboard text, or set it (`set`, `set_file`). |
+| `screen` | Capture the desktop to a PNG (`out`, default `%TEMP%\ff-screen-<ts>.png`). |
+| `schedule` | Windows scheduled tasks named `ff-<name>`: `list` / `add` (`at`, `cmd`, `daily`, `date`) / `del`. |
+| `open` | Open a file, folder or URL with the default program (ShellExecute). |
+| `fetch` | HTTP(S) request via the host's curl (`out`, `timeout`, `header`). `http://`/`https://` only, protocols restricted, max 10 redirects. |
+| `job` | Background jobs: `start` (`cmd`, `name`, `cwd`, `shell`), `list`, `logs` (streams; `tail`, `err`), `stop` (verifies process creation time — PID-reuse safe), `clean`. Logs live in `%TEMP%\ffjobs`. |
+| `batch` | Run several tool calls in one round trip: `calls=[{tool, args}, ...]` → `{"results": [{tool, ok, code, text}, ...]}`. |
+| `restart` | Kill all processes matching `name` (e.g. `notepad`, `claude`, `codex`) or `pid`, then delay-relaunch the main instance (`wait` seconds, default 2) with its original command line; MSIX/Store apps are relaunched through `explorer shell:AppsFolder\<AUMID>`. `relaunch=false` kills only; `dry_run` previews. Critical system processes and itself are refused. |
+
+## Safety & behaviour notes
+
+- Host-side tools act **with your user privileges and without confirmation prompts** — same as any script you run. Be deliberate with `rm`, `mv`, `write`.
+- `rm` is permanent unless `trash=true`; `mv` never overwrites silently (needs `force`).
+- `watch --seconds`, `--budget` and `restart --wait` are bounds-checked (finite, 0..86400 / 0..3600).
+- Over MCP, **`write stdin=true` and `run stdin="-"` are rejected** — host stdin is the JSON-RPC channel. (Both work in CLI mode.)
+- `restart` of the app that hosts the current MCP session (e.g. `claude`) drops that session's connection; the relaunch is scheduled first, so the app comes back after `wait` seconds.
+- `--elevate` on `run` triggers a UAC prompt; without it everything runs at the caller's integrity level.
+
+## Tests
+
+```powershell
+python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
+```
+
+38 checks: MCP protocol negotiation / tool schema / stdin guards, filesystem safety regressions (byte-exact patch, mv overwrite guard, cp self-inclusion, job PID-reuse guard, streaming logs), and an FFI smoke pass (sysinfo, svc, net, eventlog, handles, reg). Needs a Windows desktop session; no admin rights required.
+
+## License
+
+[MIT](LICENSE)
