@@ -11,7 +11,7 @@
 
 **Fast by design:** ~10 ms cold start, no shell spawn per call, streaming `grep`, single-pass `report`, SQLite snapshots — faster than the Windows native tool in 41 of 42 benchmark tasks, up to 181× (`systeminfo`) and 9–34× faster than PowerShell equivalents.
 
-![ffr 3.3.1 vs Windows native tools — hero chart: 41/42 tasks ≥ native, up to 181× (systeminfo), selected speed-ups](docs/benchmark-hero.png)
+![ffr vs Windows native tools — hero chart: 41/42 tasks ≥ native, up to 181× (systeminfo), selected speed-ups](docs/benchmark-hero.png)
 
 `ffr-mcp` is a stdio MCP server and CLI for Claude Desktop, Claude Code, Codex and any MCP-capable client. Your MCP client launches it as a host process, giving the agent a direct link outside its sandbox to real files, processes and Windows APIs. Search files (`grep`, `find`, `report`, SQLite `index`/`query`/`diff`), act on the host (`run`, registry, services, Event Log, TCP ports, windows, clipboard, screenshots, jobs, app restart) and self-update from signed releases (`ffr update`, SHA-256 + optional Sigstore) from one native Win32 binary. No Python, Node or Electron runtime.
 
@@ -67,9 +67,9 @@
 
 ## Performance
 
-![ffr 3.3.1 vs Windows native tools — speed-up chart (42 paired benchmarks, log scale)](docs/benchmark.png)
+![ffr vs Windows native tools — speed-up chart (42 paired benchmarks, log scale)](docs/benchmark.png)
 
-Selected results from the v3.3.1 benchmarks (42 scenarios; median wall-clock, Windows 11 x64, AMD Ryzen 9 8940HX 16C/32T; baselines are the built-in Windows tools measured on the same machine in the same session; numbers vary by machine/workload; speed-up = baseline ÷ ffr):
+Selected results from the pre-1.0 performance-pass benchmarks (42 scenarios; median wall-clock, Windows 11 x64, AMD Ryzen 9 8940HX 16C/32T; baselines are the built-in Windows tools measured on the same machine in the same session; numbers vary by machine/workload; speed-up = baseline ÷ ffr):
 
 | Task | ffr | Baseline | Speed-up |
 |---|---:|---:|---:|
@@ -84,7 +84,7 @@ Selected results from the v3.3.1 benchmarks (42 scenarios; median wall-clock, Wi
 | `grep` 22 MB, literal | 19.5 ms | findstr 40.1 ms | **2.06×** |
 | `net --listen` (TCP endpoints) | 11.9 ms | netstat 20.5 ms | **1.72×** |
 
-Startup is ~10 ms (`--version`) — faster than `findstr` with no arguments (15.4 ms here) and `cmd /c exit` (17.5 ms). The same chart covers `read --head`, `big`, `recent`, `find` and the 15k-file / 600-directory scale tree (e.g. `grep` 3.9–5.8× faster than `findstr`, `du` 3.9× than `robocopy`, `find` 4.9× than `cmd dir /s`, `report`/`big`/`recent` 26–34× than PowerShell). **41/42 tasks ≥ native**; the only slower case is `svc --full` (0.92×), which also returns per-service start/path/account fields that `sc query state= all` does not. Measured on v3.3.1; v3.4.0 adds the self-updater off the hot path, so startup and tool timings are unchanged.
+Startup is ~10 ms (`--version`) — faster than `findstr` with no arguments (15.4 ms here) and `cmd /c exit` (17.5 ms). The same chart covers `read --head`, `big`, `recent`, `find` and the 15k-file / 600-directory scale tree (e.g. `grep` 3.9–5.8× faster than `findstr`, `du` 3.9× than `robocopy`, `find` 4.9× than `cmd dir /s`, `report`/`big`/`recent` 26–34× than PowerShell). **41/42 tasks ≥ native**; the only slower case is `svc --full` (0.92×), which also returns per-service start/path/account fields that `sc query state= all` does not. Measured on the pre-1.0 performance-pass build (the charts keep its former v3.3.1 label); v1.0.0 adds the self-updater off the hot path, so startup and tool timings are unchanged.
 
 ## Real use cases
 
@@ -198,7 +198,7 @@ Deploy the ffr MCP server on this Windows machine.
    table (existing configs are backed up first; an existing [mcp_servers.ff] block is updated to the
    new path; do not remove or modify other MCP servers). Harnesses that are not installed are skipped
    with a notice (exit code 0); add -Strict to make all three mandatory.
-4. Verify the install output shows "ff 3.4.0-rust" (run: & "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version),
+4. Verify the install output shows "ff 1.0.0-rust" (run: & "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version),
    and that the configs contain mcpServers.ff / [mcp_servers.ff] with command ...\ffr.exe, args ["mcp"]
    (and CC Switch shows ff enabled for Codex).
 5. When done, tell me to fully quit and restart Claude Desktop / Codex / CC Switch, then confirm the ff

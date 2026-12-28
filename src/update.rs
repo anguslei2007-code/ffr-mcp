@@ -1479,25 +1479,25 @@ mod tests {
 
     #[test]
     fn version_compare() {
-        assert!(version_newer("3.4.1", "3.4.0-rust"));
-        assert!(version_newer("v3.5.0", "3.4.9-rust"));
-        assert!(!version_newer("3.4.0", "3.4.0-rust"));
-        assert!(!version_newer("3.3.9", "3.4.0"));
-        assert!(version_newer("3.10.0", "3.9.9"));
+        assert!(version_newer("1.0.1", "1.0.0-rust"));
+        assert!(version_newer("v1.1.0", "1.0.9-rust"));
+        assert!(!version_newer("1.0.0", "1.0.0-rust"));
+        assert!(!version_newer("0.9.9", "1.0.0"));
+        assert!(version_newer("1.10.0", "1.9.9"));
     }
 
     #[test]
     fn manifest_validation() {
         let ok = json!({
-            "version": "3.4.1", "tag": "v3.4.1",
+            "version": "1.0.1", "tag": "v1.0.1",
             "exe": {"name": "ffr.exe", "size": 123, "sha256": "a".repeat(64), "sigstore": "ffr.exe.sigstore.json"}
         });
         let m = parse_manifest(&ok).unwrap();
-        assert_eq!(m.version, "3.4.1");
+        assert_eq!(m.version, "1.0.1");
         assert_eq!(m.sigstore.as_deref(), Some("ffr.exe.sigstore.json"));
         let bad = json!({"version": "x", "tag": "v1", "exe": {"name": "ffr.exe", "size": 1, "sha256": "zz"}});
         assert!(parse_manifest(&bad).is_err());
-        let bad2 = json!({"version": "3.4.1", "tag": "v3.4.1", "exe": {"name": "..\\\\evil.exe", "size": 1, "sha256": "a".repeat(64)}});
+        let bad2 = json!({"version": "1.0.1", "tag": "v1.0.1", "exe": {"name": "..\\\\evil.exe", "size": 1, "sha256": "a".repeat(64)}});
         assert!(parse_manifest(&bad2).is_err());
     }
 

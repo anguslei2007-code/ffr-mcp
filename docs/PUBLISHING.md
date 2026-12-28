@@ -36,11 +36,11 @@ git push -u origin main
 ```
 
 After the repo exists: set the **About** description above, add the **topics** above, and (optionally)
-attach a built `ffr.exe` to a GitHub Release (v3.3.0) — binaries are intentionally not committed.
+attach a built `ffr.exe` to a GitHub Release (v1.0.0) — binaries are intentionally not committed.
 
 
 ## Release workflow
 
-- Push a version tag (`v*`, e.g. `git tag v3.4.0 && git push origin v3.4.0`). `.github/workflows/release.yml` runs fmt/clippy/tests, builds the locked release, packages `ffr-mcp-<tag>-win64.zip`, writes `ffr.exe.sha256`, signs `ffr.exe` and the zip with keyless Sigstore (`cosign sign-blob`, bundles `*.sigstore.json`), writes the update manifest `latest.json`, attests build provenance (`actions/attest-build-provenance`), and creates the GitHub Release with `ffr.exe`, its checksum + Sigstore bundle, `latest.json`, the zip and its checksum + Sigstore bundle. `ffr update` reads `releases/latest/download/latest.json`.
+- Push a version tag (`v*`, e.g. `git tag v1.0.0 && git push origin v1.0.0`). `.github/workflows/release.yml` runs fmt/clippy/tests, builds the locked release, packages `ffr-mcp-<tag>-win64.zip`, writes `ffr.exe.sha256`, signs `ffr.exe` and the zip with keyless Sigstore (`cosign sign-blob`, bundles `*.sigstore.json`), writes the update manifest `latest.json`, attests build provenance (`actions/attest-build-provenance`), and creates the GitHub Release with `ffr.exe`, its checksum + Sigstore bundle, `latest.json`, the zip and its checksum + Sigstore bundle. `ffr update` reads `releases/latest/download/latest.json`.
 - `docs/demo.gif` is the terminal demo embedded at the top of both READMEs.
 - `docs/social-preview.png` is the 1280×640 social preview image to upload in Settings → General → Social preview (GitHub does not read it from the repo automatically).

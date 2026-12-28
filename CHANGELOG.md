@@ -1,18 +1,18 @@
 # Changelog
 
-## Unreleased — installer skips missing harnesses by default
+## 1.0.0 — 2026-12-28 (version numbering restarts at 1.0.0 — signed self-update, automatic update checks, installer skip-if-missing)
 
-- **`install.ps1` skip-if-missing**: a harness that is not installed no longer fails the installer. No Claude Desktop config dir → `Claude Desktop not found - skipped`; no `~\.codex` → `Codex not found - skipped`; no `%USERPROFILE%\.cc-switch\cc-switch.db` → `CC Switch not found - skipped`; the installer prints the notice, continues and exits 0, and a plain install on a machine without any of the three never probes for Python. Explicit `-ClaudeConfig` / `-CodexConfig` / `-CcSwitchDb` paths must exist (error otherwise), and a target that exists but cannot be updated (DB without `enabled_codex`, missing Python 3.11+ for a needed edit, failed write or read-back) is still an error. New opt-in switches: `-RequireClaude`, `-RequireCodex`, `-RequireCcSwitch`, `-Strict` (all three) restore fail-on-missing; `-PromptMissing` asks `Skip? [Y/n]` (default Y on Enter/EOF) before skipping. `-SkipX` together with `-RequireX` is rejected.
-- **Docs/tests**: README / README.zh-CN one-click deploy section, options list, deploy prompt and install notes updated; `tests/test_ffr.py` is now **146 checks** — "missing CC Switch DB fails by default" became "explicit missing `-CcSwitchDb` fails" and new checks cover the default skip without Python (isolated HOME/APPDATA, failing python shims on PATH), `-RequireCcSwitch` / `-RequireCodex` / `-Strict` failures, `-PromptMissing` (`n` fails, Enter skips), explicit missing `-ClaudeConfig`, explicit `-CodexConfig` in a missing directory, and an existing Codex config without Python 3.11+.
-
-## 3.4.0 — 2026-12-28 (signed self-update + automatic update checks)
+Version numbering restarts at **1.0.0**. The 2026-12-25 – 2026-12-27 development releases, originally numbered 3.0.0–3.4.0, are kept below as pre-1.0 history.
 
 - **Sigstore signing + build provenance**: the release workflow now requests `id-token: write` / `attestations: write`, installs `cosign` (pinned `sigstore/cosign-installer@v4.1.4`), signs `ffr.exe` and the release zip with keyless `cosign sign-blob` (OIDC identity bound to `https://github.com/taichiia/ffr-mcp/.github/workflows/release.yml@refs/tags/v*`, Fulcio cert + Rekor entry), verifies both bundles in-workflow, and attests build provenance (`actions/attest-build-provenance@v4.2.2`) for `ffr.exe`, the zip and `latest.json`. New release assets: `ffr.exe.sigstore.json`, `ffr-mcp-<tag>-win64.zip.sigstore.json`, and `latest.json` (update manifest). Binaries are still **not Authenticode-signed** (no certificate), so SmartScreen may warn; SHA-256 + Sigstore + attestation cover integrity and provenance.
 - **`ffr update` (new 37th tool)**: `--check` fetches `latest.json` and prints current/latest version, size, SHA-256 and URLs without changing anything; default apply downloads the exe with the system `curl.exe`, verifies size + SHA-256 (and Sigstore when `cosign` is available; `--sigstore` makes it mandatory), keeps the previous binary as `ffr.exe.bak-<sha8>`, stages beside the exe and renames into place with rollback on failure; `--status` shows cached state; `--auto on|off` toggles opt-in auto-apply; `--force` reinstalls the same version; `--base` (https or localhost http for tests) / `--timeout` / `--json`. State lives in `%LOCALAPPDATA%\ffr\update.json` (override `FFR_UPDATE_STATE`) with an update lock; manifest exe names are validated to a safe basename and sizes bounded to 64 MiB. Self-contained SHA-256 implementation, no new crate dependencies. On Windows the updater honours the system proxy (or `HTTPS_PROXY`/`ALL_PROXY`) and passes `--ssl-no-revoke` for restricted networks.
 - **MCP `update` tool + background checks**: `update` action `check|apply|status|auto` with `sigstore`, `force`, `timeout`, `json`. `ffr mcp` starts a detached thread after a 4 s delay that checks the manifest at most once per 24 h, caches the result and prints one stderr notice when a newer release exists; auto-apply is off unless opted in (`ffr update --auto on` or `FFR_AUTO_UPDATE=1`). Opt out of checks with `FFR_NO_UPDATE_CHECK=1`; override the base URL with `FFR_UPDATE_BASE_URL`. CLI startup and all hot paths never touch the updater; server initialization stays non-blocking.
-- **Docs/tests**: README/README.zh-CN updated for 37 tools, `ff 3.4.0-rust`, the self-update & Sigstore verification section, and revised signing wording; `docs/PUBLISHING.md` and release notes updated; `tests/test_ffr.py` is now **137 checks** (adds update status/auto toggle, manifest check, apply with backup, up-to-date/`--force`, SHA-256 mismatch abort, `--sigstore` gating, MCP `update` tool and background check). Performance benchmarks in the README remain the v3.3.1 measurements (hot paths unchanged; v3.4.0 adds the updater off the hot path).
+- **`install.ps1` skip-if-missing**: a harness that is not installed no longer fails the installer. No Claude Desktop config dir → `Claude Desktop not found - skipped`; no `~\.codex` → `Codex not found - skipped`; no `%USERPROFILE%\.cc-switch\cc-switch.db` → `CC Switch not found - skipped`; the installer prints the notice, continues and exits 0, and a plain install on a machine without any of the three never probes for Python. Explicit `-ClaudeConfig` / `-CodexConfig` / `-CcSwitchDb` paths must exist (error otherwise), and a target that exists but cannot be updated (DB without `enabled_codex`, missing Python 3.11+ for a needed edit, failed write or read-back) is still an error. New opt-in switches: `-RequireClaude`, `-RequireCodex`, `-RequireCcSwitch`, `-Strict` (all three) restore fail-on-missing; `-PromptMissing` asks `Skip? [Y/n]` (default Y on Enter/EOF) before skipping. `-SkipX` together with `-RequireX` is rejected.
+- **Docs/tests**: README / README.zh-CN updated for 37 tools, `ff 1.0.0-rust` and the self-update & Sigstore verification section, then slimmed (duplicated MCP config snippets removed, Performance/Why/comparison sections merged, tool tables shortened, the deploy prompt and manual verification folded into `<details>`, and detailed protocol, behaviour and `install.ps1` notes moved to `docs/SAFETY.md`); `docs/PUBLISHING.md` and release notes updated; `tests/test_ffr.py` is now **146 checks** — the 137 from the self-update work (adds update status/auto toggle, manifest check, apply with backup, up-to-date/`--force`, SHA-256 mismatch abort, `--sigstore` gating, MCP `update` tool and background check) plus 9 for the installer skip/require behaviour (default skip without Python with isolated HOME/APPDATA and failing python shims, `-RequireCcSwitch` / `-RequireCodex` / `-Strict` failures, `-PromptMissing` answering `n` vs Enter, explicit missing `-ClaudeConfig`, explicit `-CodexConfig` in a missing directory, existing Codex config without Python 3.11+). Performance benchmarks in the README remain the pre-1.0 performance-pass measurements (hot paths unchanged; v1.0.0 adds the updater off the hot path).
 
-## 3.3.1 — 2026-12-27 (performance pass: grep, tree walks, host queries, startup)
+## Pre-1.0 history (development releases, originally numbered 3.0.0–3.4.0)
+
+### 3.3.1 — 2026-12-27 (performance pass: grep, tree walks, host queries, startup)
 
 Measured on the development laptop (Ryzen 9 8940HX, Windows 11): paired, interleaved old-vs-new CLI runs on the same synthetic tree, median of 15 trials; output-equality checked for deterministic commands (and diffed field-by-field on Linux fixtures). Only the MCP server itself was not timed separately — the same code paths back both modes.
 
@@ -23,7 +23,7 @@ Measured on the development laptop (Ryzen 9 8940HX, Windows 11): paired, interle
 - **Tried and reverted**: parallel `ls --long` metadata (DirEntry metadata is readdir-cached on Windows; the pool cost more than it saved), chunk-parallel regex scanning (see grep).
 - **Tests**: `tests/test_ffr.py` is now **125 checks** — adds `grep -i` literal chunk-boundary and mixed-case checks, multi-file pool `--files-only` / `--max` / no-match checks, `find --limit` truncation, `du` parallel totals, and `svc` default vs `--full` (CLI + MCP).
 
-## Unreleased — hardening follow-up (seventh external review)
+### Unreleased — hardening follow-up (seventh external review)
 
 Triage of the external audit table against `00e3ac7`: all real non-design findings are fixed; design-intent items I-1 (MCP tool annotations / category toggle) and I-2 (CC Switch required by default) remain intentionally unchanged. Authenticode signing remains impossible without a certificate: L-16 adds `--locked` builds plus SHA-256 checksum generation in CI and documentation, and releases are marked unsigned.
 
@@ -41,19 +41,19 @@ Triage of the external audit table against `00e3ac7`: all real non-design findin
 - **Build/docs/tests (L-15, L-16, L-17)**: CI clippy/build use `--locked`, CI prints an `ffr.exe.sha256` checksum (binaries remain unsigned — no certificate); `tests/test_ffr.py` requires Python 3.11+ (`tomllib`) with a clear error; dead code removed, glob char classes sanitized, `db_big`/`db_recent`/`db_du` report truncation, and the README version example now matches the actual `ff 3.3-rust` output. Test suite is now **114 checks** (all passing).
 - **Design intent, not changed (I-1)**: MCP tool annotations and per-category enable/disable switches remain out of scope.
 
-## Unreleased — hardening follow-up (sixth external review)
+### Unreleased — hardening follow-up (sixth external review)
 
 - **fetch(out=PATH) cancellation + Job cleanup (P2)**: the `-o FILE` output mode now goes through the same `spawn` + Job Object (`KILL_ON_JOB_CLOSE`) + cancellation watcher path as stdout streaming (no more blocking `status()`), so `notifications/cancelled` and stdin EOF terminate curl in both modes. `assign_child` is checked; if Job assignment fails/unavailable the watcher falls back to `TerminateProcess` on the child PID instead of leaving it untracked.
 - **Tests**: `tests/test_ffr.py` is now 84 checks (adds explicit-cancel and stdin-EOF regressions for hanging `fetch(out=PATH, timeout=0)`).
 
-## Unreleased — hardening follow-up (fifth external review)
+### Unreleased — hardening follow-up (fifth external review)
 
 - **MCP EOF shutdown grace + fetch cancellation (P2)**: `fetch` now puts curl in a Job Object (`KILL_ON_JOB_CLOSE`) and watches the call's cancel token, terminating curl within ~25 ms on cancellation; stdin EOF waits at most 1 s for workers to finish and then exits (Job handles close, child trees die via `KILL_ON_JOB_CLOSE`), so tools that cannot be cancelled no longer block shutdown indefinitely.
 - **grep max_file_size_mb validation (P2)**: the value must be finite and either 0 (unlimited) or ≤ 256 MiB; `1e308`, `inf`, NaN and negative values are rejected with a clear error (CLI + MCP), preventing saturation to `u64::MAX` and unbounded whole-file reads.
 - **batch escaped tool-name budget (P2)**: tool names are sanitised (control characters → `.`) and clipped by JSON-escaped byte length (≤ 128); tail reserves are computed from each remaining item's actual worst-case serialized size instead of a fixed 512-byte guess, so escape-heavy names cannot push the batch JSON over 2 MiB.
 - **Tests**: `tests/test_ffr.py` is now 82 checks (adds hanging-fetch EOF cancellation, grep huge/non-finite max-file-size rejection, escaped tool-name batch budget regression).
 
-## Unreleased — hardening follow-up (fourth external review)
+### Unreleased — hardening follow-up (fourth external review)
 
 - **install.ps1 TOML safety (P1)**: Codex config updates are delegated to `install_helper.py`: a top-level TOML table scanner skips comments and single/multi-line strings, replaces only the real `[mcp_servers.ff]` table, then reparses with `tomllib` and verifies both `command`/`args` and that the rest of the config is unchanged before an atomic write (plus read-back verification). Multiline strings containing `[mcp_servers.ff]` examples are preserved.
 - **MCP EOF cleanup (P2)**: stdin EOF/read errors now set every in-flight cancel token and join all workers before exit; `run` Job objects use `KILL_ON_JOB_CLOSE` (extended limit info, class 9), so remaining child trees die even on abrupt exit; a regression test verifies no orphaned child after EOF.
@@ -63,7 +63,7 @@ Triage of the external audit table against `00e3ac7`: all real non-design findin
 - **CC Switch enforcement (P2)**: missing CC Switch DB, missing Python 3.11+ (`sqlite3` + `tomllib`), or a missing `enabled_codex` column now fail the installer by default; only explicit `-SkipCcSwitch` skips registration.
 - **Tests**: `tests/test_ffr.py` is now 78 checks, adding regressions for truncated batch JSON validity (MCP + CLI), grep unlimited binary-regex rejection (CLI + MCP), MCP EOF killing a running child, TOML-safe Codex convergence with multiline-string decoys, and CC Switch failure-by-default/schema checks.
 
-## Unreleased — hardening follow-up (third external review)
+### Unreleased — hardening follow-up (third external review)
 
 - **`grep` (P1)**: large binary files (>32 MiB) with regex patterns are now scanned whole-file (bounded by `max_file_size_mb`, default 64 MiB) instead of a 2048-byte-carry chunked scan that silently dropped long matches straddling a chunk edge (e.g. `A{3000}`). The `memmap2` dependency was removed: files are streamed/read instead of mapped, so a log rotated/truncated by another process cannot raise `EXCEPTION_IN_PAGE_ERROR` and take down the server.
 - **MCP hardening (P2)**: request lines are capped at 1 MiB (oversized lines get a JSON-RPC `-32600` error and are drained without killing the server); tool result text is captured through a 2 MiB capped writer (extra bytes counted, explicit truncation marker appended); `batch` allows at most 32 calls and shares the 2 MiB budget; `tools/call` runs on worker threads (max 8 in flight, `-32000` busy error) so `ping`/`tools/list` stay responsive, and `notifications/cancelled` sets a cancel token — `watch` (timer/CancelIoEx) and `run` (kills the job tree, exit 130) abort, and the cancelled call's response is suppressed. `tools/call` inside a JSON-RPC batch array is rejected (`-32600`). `fetch` now streams stdout to the caller's writer and caps collected stderr at 64 KiB instead of buffering the whole response.
@@ -71,7 +71,7 @@ Triage of the external audit table against `00e3ac7`: all real non-design findin
 - **`chrono` removed (P3)**: `tstr` and `parse_since` now use the Win32 time-zone APIs (`SystemTimeToTzSpecificLocalTime` / `TzSpecificLocalTimeToSystemTime`; pure-UTC fallback on non-Windows), clearing RUSTSEC-2026-0543 (unmaintained) and dropping the dependency.
 - **Tests**: `tests/test_ffr.py` is now 69 checks, adding regressions for the >32 MiB binary cross-chunk regex, MCP oversized request line / batch-array rejection / call-count cap / result & batch byte caps / async `watch` / cancellation of `watch` and `run` / streaming `fetch`, local-time formatting and `--since` parsing, and `install.ps1` convergence + CC Switch upsert.
 
-## Unreleased — security & correctness hardening (second external review)
+### Unreleased — security & correctness hardening (second external review)
 
 - **Bundled SQLite upgraded**: `rusqlite` 0.32 → 0.41 (`libsqlite3-sys` 0.30.1 → 0.39.1, SQLite 3.54.1; fixes CVE-2026-119375 / RUSTSEC-2026-0459). MSRV is now Rust 1.89.
 - **No CWD executable hijack**: system tools are started by absolute path (`%SystemRoot%\explorer.exe`, `%SystemRoot%\System32\{cmd,taskkill,curl,schtasks,powershell}.exe`); `pwsh`/`sh`/`bash` are resolved through PATH manually instead of CreateProcess's CWD-first search; `restart`'s detached `__relaunch` helper uses the absolute explorer path.
@@ -85,7 +85,7 @@ Triage of the external audit table against `00e3ac7`: all real non-design findin
 - **Tests**: `tests/test_ffr.py` is now 50 checks and adds regressions for parallel grep boundaries, empty-pattern rejection (CLI + MCP), read-only query, CWD-hijack (cmd/powershell), inherited-pipe timeout, held-handle restart and `rm --trash`.
 - **CI / style**: actions pinned to commit SHAs, `permissions: contents: read`, `cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D warnings` gates, `cargo audit` step; tree is `cargo fmt` + clippy clean (dead-code/FFI naming lints allowed crate-wide where they reflect Win32 declarations).
 
-## 3.3.0 — 2026-12-26
+### 3.3.0 — 2026-12-26
 
 Security & robustness hardening (from an external review):
 
@@ -100,18 +100,18 @@ Security & robustness hardening (from an external review):
 - **`run` timeout** kills the whole process tree on Windows (`taskkill /T /F`, exit 124).
 - Added `tests/test_ffr.py` (38 checks: MCP protocol/schema, filesystem safety, FFI smoke).
 
-## 3.2.1 — 2026-12-26
+### 3.2.1 — 2026-12-26
 
 - `restart`: relaunching MSIX/Store packaged apps goes through `explorer.exe shell:AppsFolder\<AUMID>` (AUMID from `GetApplicationUserModelId`); a direct `CreateProcess` of a packaged exe starts it window-less.
 
-## 3.2.0 — 2026-12-26
+### 3.2.0 — 2026-12-26
 
 - New `restart` CLI command / MCP tool: kill processes by image name or pid (critical-process guards), then delay-relaunch the main instance via a detached helper that survives the parent's kill-on-close job. 36 tools total.
 
-## 3.1.0 — 2026-12-25
+### 3.1.0 — 2026-12-25
 
 - Host-side action tools (21 new MCP tools, 35 total): `run write cp mv rm mkdir touch reg eventlog svc net sysinfo handles windows clip screen schedule open fetch job batch`.
 
-## 3.0.0 — 2026-12-25
+### 3.0.0 — 2026-12-25
 
 - Rust port of ff (Python 2.2): 14 read-only file/search tools (`ls stat du report big recent find grep read index diff query watch usn`), MCP stdio server, CLI.
