@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — restart: relaunch helper breaks away from the run job
+
+- **`restart` relaunch fix**: when `ff restart` ran through `ff run` (e.g. the MCP `run` tool), the restarted app did not come back on its own: the `__relaunch` helper inherited the `run` tool's `KILL_ON_JOB_CLOSE` job and was terminated with it (and with the app being restarted) before its delay elapsed / before the `explorer.exe shell:AppsFolder\<AUMID>` activation of the packaged app completed. `winjob::Job` now sets `JOB_OBJECT_LIMIT_BREAKAWAY_OK` and `spawn_relaunch_helper` passes `CREATE_BREAKAWAY_FROM_JOB` (falling back to the old flags when the surrounding job forbids breakaway), so the helper and its explorer activation outlive the job.
+- **Tests**: `tests/test_ffr.py` is now **151 checks** (new: the `__relaunch` helper's child survives the `run` job ending).
+
 ## 1.0.1 — 2026-12-28 (installer notices / installs Sigstore cosign)
 
 - **`install.ps1` cosign detection + `-InstallCosign`**: after installing ffr the script looks for a `cosign` binary (`FFR_COSIGN`, PATH, the winget Links dir, `%LOCALAPPDATA%\Programs\cosign`) and prints either `cosign found: ...` or a non-fatal `Sigstore: cosign not found - 'ffr update' will verify SHA-256 only ...` notice. `-InstallCosign` installs cosign when missing: winget package `Sigstore.Cosign` when winget is available (`--proxy` passed through from `HTTPS_PROXY`), falling back to downloading `cosign-windows-amd64.exe` + `cosign_checksums.txt` from the latest GitHub release, checking the SHA-256, copying to `%LOCALAPPDATA%\Programs\cosign\cosign.exe` and adding that folder to the user PATH; an existing cosign is reused (`cosign already present`). Winget's `cosign-windows-amd64.exe` gets a canonical `cosign.exe` hard link (copy fallback) in `%LOCALAPPDATA%\Programs\cosign` added to the user PATH, because `ffr update` looks for a file named `cosign`/`cosign.exe`. With cosign installed, `ffr update` verifies the release's Sigstore bundle automatically (`sigstore: verified`) and `--sigstore` works.

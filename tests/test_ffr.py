@@ -877,6 +877,28 @@ def main():
     rc, out, err = run_cli(["restart", "--pid", "4", "--no-relaunch", "--dry-run"])
     check("restart refuses critical process", rc != 0 and b"critical" in err, (rc, err[:140]))
 
+    # The relaunch helper is spawned from inside `ff run`'s kill-on-close Job; it must
+    # break away so its child (here cmd.exe, after a ~1 s ping) survives the job ending.
+    probe = os.path.join(TMP, "relaunch-probe.txt")
+    if os.path.exists(probe):
+        os.remove(probe)
+    cmd_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+    rc, out, err = run_cli(["run", "--", EXE, "__relaunch", "200", TMP, cmd_exe,
+                            '/c ping -n 2 127.0.0.1 >nul & echo relaunch-ok> "%s"' % probe, ""], timeout=25)
+    probe_txt = ""
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        if os.path.exists(probe):
+            try:
+                probe_txt = open(probe, encoding="utf-8", errors="replace").read().strip()
+            except Exception:
+                pass
+            if probe_txt:
+                break
+        time.sleep(0.05)
+    check("restart relaunch helper breaks away from the run job",
+          probe_txt == "relaunch-ok", (rc, out[:120], err[:120], probe_txt))
+
     # ---------- MCP stdin EOF cancels a running run child (no orphan) ----------
     orphan = os.path.join(TMP, "ffrorphan.exe")
     shutil.copyfile(r"C:\Windows\System32\ping.exe", orphan)

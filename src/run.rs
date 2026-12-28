@@ -61,6 +61,9 @@ pub(crate) mod winjob {
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    /// Lets a child that explicitly passes CREATE_BREAKAWAY_FROM_JOB (the
+    /// `ff restart` relaunch helper) leave the job; ordinary children stay in it.
+    const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0800;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -85,7 +88,8 @@ pub(crate) mod winjob {
             // Kill every remaining process when the last job handle closes (normal
             // drop, MCP stdin EOF cleanup, or this process exiting/crashing).
             let mut info: ExtendedLimitInformation = unsafe { std::mem::zeroed() };
-            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.basic.limit_flags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
             let ok = unsafe {
                 SetInformationJobObject(
                     h,

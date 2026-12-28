@@ -1651,20 +1651,34 @@ pub mod imp {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let cur = std::env::current_exe().map_err(|e| format!("current_exe: {}", e))?;
-        std::process::Command::new(&cur)
-            .arg("__relaunch")
-            .arg(ms.to_string())
-            .arg(&cwd)
-            .arg(exe)
-            .arg(args)
-            .arg(aumid)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x00000008 /*DETACHED_PROCESS*/ | 0x00000200 /*CREATE_NEW_PROCESS_GROUP*/ | 0x08000000 /*CREATE_NO_WINDOW*/)
-            .spawn()
-            .map_err(|e| format!("spawn __relaunch: {}", e))?;
-        Ok(())
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW, plus
+        // CREATE_BREAKAWAY_FROM_JOB: `ff restart` usually runs inside the `run`
+        // tool's KILL_ON_JOB_CLOSE job (which now allows breakaway), and the
+        // helper—and the explorer.exe it activates—must outlive that job: the job
+        // closes as soon as the restart command exits or the app being restarted
+        // dies, which would otherwise kill the helper before its sleep ends.
+        let base: u32 = 0x00000008 | 0x00000200 | 0x08000000;
+        let spawn = |flags: u32| {
+            std::process::Command::new(&cur)
+                .arg("__relaunch")
+                .arg(ms.to_string())
+                .arg(&cwd)
+                .arg(exe)
+                .arg(args)
+                .arg(aumid)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(flags)
+                .spawn()
+        };
+        match spawn(base | 0x0100_0000 /*CREATE_BREAKAWAY_FROM_JOB*/) {
+            Ok(_) => Ok(()),
+            // A job that forbids breakaway: retry inside it (previous behaviour).
+            Err(_) => spawn(base)
+                .map(|_| ())
+                .map_err(|e| format!("spawn __relaunch: {}", e)),
+        }
     }
 
     #[repr(C)]
