@@ -1414,7 +1414,7 @@ def main():
         rc, out, err = urun(exe1, ["update", "--status", "--json"], env1)
         s0 = ujson(out)
         check("update status initial",
-              rc == 0 and s0.get("current_version") == "1.0.0-rust" and s0.get("auto_update") is False
+              rc == 0 and s0.get("current_version") == "1.0.1-rust" and s0.get("auto_update") is False
               and s0.get("state_file") == env1["FFR_UPDATE_STATE"], (rc, out[:200], err[:160]))
         rc, out, err = urun(exe1, ["update", "--auto", "on", "--json"], env1)
         rc2, out2, _ = urun(exe1, ["update", "--status", "--json"], env1)
@@ -1439,7 +1439,7 @@ def main():
               rc == 0 and aj.get("updated") is True and aj.get("sha256") == upd_sha and replaced and restored,
               (rc, out[:240], err[:180], baks))
 
-        write_upd_manifest(version="1.0.0")
+        write_upd_manifest(version="1.0.1")
         exe2, dir2 = fresh_upd_exe()
         env2 = upd_env("upd_state_same")
         rc, out, err = urun(exe2, ["update", "--json"], env2)
