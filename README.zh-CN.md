@@ -178,9 +178,11 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 Python 3.11+（含 `sqlite3` 与 `tomllib`）只在确实需要编辑 Codex 配置或 CC Switch 数据库时才要求 —— 两者都不存在或被跳过时，安装器根本不会去找 Python。目标存在但缺少 Python 时会报错，并提示安装 Python 3.11+ 或传 `-SkipCodex` / `-SkipCcSwitch`。
 
+安装器还会探测 `cosign`（`FFR_COSIGN` 或 PATH），找不到时打印一条提示 —— 此时 `ffr update` 只校验 SHA-256 并记录 `sigstore: skipped`。传 `-InstallCosign` 可顺手装上 cosign（winget 可用时装 `Sigstore.Cosign` 包，否则下载官方 `cosign-windows-amd64.exe` 并用 `cosign_checksums.txt` 校验后放到 `%LOCALAPPDATA%\Programs\cosign` 并加入 PATH）；之后 `ffr update` 会自动校验 Release 签名。
+
 完成后重启 Claude Desktop / Codex / CC Switch 即可加载。
 
-参数：`-Exe <路径>`（用指定二进制）、`-NoBuild`、`-SkipClaude`、`-SkipCodex`、`-SkipCcSwitch`、`-SkipPath`、`-InstallDir <目录>`、`-ClaudeConfig <文件>`、`-CodexConfig <文件>`、`-CcSwitchDb <文件>`、`-RequireClaude`、`-RequireCodex`、`-RequireCcSwitch`、`-Strict`、`-PromptMissing`。安装器细节与边界情况：[docs/SAFETY.md](docs/SAFETY.md#installer-installps1)（英文）。
+参数：`-Exe <路径>`（用指定二进制）、`-NoBuild`、`-SkipClaude`、`-SkipCodex`、`-SkipCcSwitch`、`-SkipPath`、`-InstallDir <目录>`、`-ClaudeConfig <文件>`、`-CodexConfig <文件>`、`-CcSwitchDb <文件>`、`-RequireClaude`、`-RequireCodex`、`-RequireCcSwitch`、`-Strict`、`-PromptMissing`、`-InstallCosign`。安装器细节与边界情况：[docs/SAFETY.md](docs/SAFETY.md#installer-installps1)（英文）。
 
 <details>
 <summary>部署提示词（直接发给你的 AI）</summary>
@@ -196,7 +198,7 @@ Python 3.11+（含 `sqlite3` 与 `tomllib`）只在确实需要编辑 Codex 配�
    它会装到 %LOCALAPPDATA%\Programs\ffr\ffr.exe、加入 PATH，并把 "ff" 服务器合并进
    Claude Desktop 的 claude_desktop_config.json、~\.codex\config.toml 以及 CC Switch 的
    mcp_servers 表（已有配置先备份；已有的 [mcp_servers.ff] 块会更新为新路径；不要删除或改动其它 MCP 服务器）。
-   没安装的 harness 会打印提示后跳过（退出码 0）；要三个都强制存在就加 -Strict。
+   没安装的 harness 会打印提示后跳过（退出码 0）；要三个都强制存在就加 -Strict；要顺手装 Sigstore cosign 就加 -InstallCosign。
 4. 验证安装输出显示 "ff 1.0.0-rust"（& "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version），
    并且配置里出现 mcpServers.ff / [mcp_servers.ff]，command 指向 …\ffr.exe、args 为 ["mcp"]
    （CC Switch 中 ff 也已对 Codex 启用）。
@@ -220,7 +222,7 @@ ffr update --force      # 版本相同时强制重装
 ```
 
 - **安全替换**：清单里的 exe 只接受纯文件名，大小有界（≤64 MiB），在触碰现有二进制前校验大小 + SHA-256。旧二进制保留为 `ffr.exe.bak-<old-sha8>`，新文件先暂存到 exe 同目录再改名就位（失败自动回滚）。状态文件在 `%LOCALAPPDATA%\ffr\update.json`（可用 `FFR_UPDATE_STATE` 覆盖），带锁防止并发更新。下载用系统 `curl.exe`，读取 Windows 系统代理（或 `HTTPS_PROXY`/`ALL_PROXY`），并带 `--ssl-no-revoke` 兼容受限网络（仍校验证书链）。
-- **Sigstore**：找到 `cosign`（`FFR_COSIGN` 或 `PATH`）时，会用本仓库 Release workflow 的身份（`https://github.com/taichiia/ffr-mcp/.github/workflows/release.yml@refs/tags/v*`，OIDC 签发者 `https://token.actions.githubusercontent.com`）验证 exe 的 `.sigstore.json` 签名包；`--sigstore` 把校验设为强制。没有 cosign 时仍校验 SHA-256，结果记为 `skipped`。
+- **Sigstore**：找到 `cosign`（`FFR_COSIGN` 或 `PATH`）时，会用本仓库 Release workflow 的身份（`https://github.com/taichiia/ffr-mcp/.github/workflows/release.yml@refs/tags/v*`，OIDC 签发者 `https://token.actions.githubusercontent.com`）验证 exe 的 `.sigstore.json` 签名包；`--sigstore` 把校验设为强制。没有 cosign 时仍校验 SHA-256，结果记为 `skipped`。`install.ps1 -InstallCosign` 可在缺失时帮你装好 cosign（winget 的 `Sigstore.Cosign` 包，或经校验的 GitHub Release 二进制）。
 - **后台检查与 MCP 工具**：`ffr mcp` 启动 4 秒后最多每 24 小时检查一次清单（仅向 stderr 输出提示；用 `FFR_NO_UPDATE_CHECK=1` 关闭）—— 自动应用默认关闭（`ffr update --auto on` 或 `FFR_AUTO_UPDATE=1` 开启）。MCP `update` 工具提供相同动作。`FFR_UPDATE_BASE_URL` 可指向镜像（`https://`，测试可用 localhost http）。更新会替换磁盘上的 exe，重启 MCP 客户端后生效。
 
 <details>
@@ -292,7 +294,7 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-146 项检查，覆盖 MCP 协议协商与加固（字节上限、截断、取消、stdin EOF 清理）、文件系统安全回归、安装器收敛与跳过/强制行为、自更新，以及 FFI 冒烟。需要 Windows 桌面会话，不需要管理员。完整清单见 [tests/test_ffr.py](tests/test_ffr.py) 与 [CHANGELOG](CHANGELOG.md)。
+150 项检查，覆盖 MCP 协议协商与加固（字节上限、截断、取消、stdin EOF 清理）、文件系统安全回归、安装器收敛与跳过/强制行为、自更新，以及 FFI 冒烟。需要 Windows 桌面会话，不需要管理员。完整清单见 [tests/test_ffr.py](tests/test_ffr.py) 与 [CHANGELOG](CHANGELOG.md)。
 
 ## 关键词 / Topics
 

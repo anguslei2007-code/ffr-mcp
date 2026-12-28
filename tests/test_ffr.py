@@ -1202,6 +1202,7 @@ def main():
     bare_env["APPDATA"] = noapp
     bare_env["LOCALAPPDATA"] = nolocal
     bare_env["PATH"] = nopy
+    bare_env["FFR_COSIGN"] = ""
 
     def _ps(args, env=None, stdin=None):
         return subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", install_ps1] + args,
@@ -1219,6 +1220,43 @@ def main():
           and not os.path.exists(os.path.join(nohome, ".codex"))
           and not os.path.exists(os.path.join(nohome, ".cc-switch")),
           (p_none.returncode, none_out[-400:]))
+
+    check("install.ps1 notices missing cosign (sigstore stays optional)",
+          p_none.returncode == 0 and "cosign not found" in none_out,
+          none_out[-300:])
+
+    cosign_dir = os.path.join(inst_root, "cosign_bin")
+    os.makedirs(cosign_dir, exist_ok=True)
+    with open(os.path.join(cosign_dir, "cosign.cmd"), "w", encoding="ascii", newline="") as _f:
+        _f.write("@echo cosign version 0.0-fake\r\n@exit /b 0\r\n")
+    cosign_env = dict(bare_env)
+    cosign_env["PATH"] = cosign_dir
+    p_cs_found = _ps(["-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst_cosign_detect"), "-SkipPath",
+                      "-SkipClaude", "-SkipCodex", "-SkipCcSwitch"], cosign_env)
+    cs_found_out = p_cs_found.stdout + p_cs_found.stderr
+    check("install.ps1 reports a cosign binary found on PATH",
+          p_cs_found.returncode == 0 and "cosign found" in cs_found_out and "cosign not found" not in cs_found_out,
+          (p_cs_found.returncode, cs_found_out[-300:]))
+
+    cosign_win_dir = os.path.join(inst_root, "cosign_win_bin")
+    os.makedirs(cosign_win_dir, exist_ok=True)
+    with open(os.path.join(cosign_win_dir, "cosign-windows-amd64.cmd"), "w", encoding="ascii", newline="") as _f:
+        _f.write("@echo cosign version 0.0-fake\r\n@exit /b 0\r\n")
+    cosign_win_env = dict(bare_env)
+    cosign_win_env["PATH"] = cosign_win_dir
+    p_cs_win = _ps(["-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst_cosign_winnamed"), "-SkipPath",
+                    "-SkipClaude", "-SkipCodex", "-SkipCcSwitch"], cosign_win_env)
+    cs_win_out = p_cs_win.stdout + p_cs_win.stderr
+    check("install.ps1 reports a winget-style cosign-windows-amd64 binary found on PATH",
+          p_cs_win.returncode == 0 and "cosign found" in cs_win_out and "cosign not found" not in cs_win_out,
+          (p_cs_win.returncode, cs_win_out[-300:]))
+
+    p_cs_have = _ps(["-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst_cosign_present"), "-SkipPath",
+                     "-SkipClaude", "-SkipCodex", "-SkipCcSwitch", "-InstallCosign"], cosign_env)
+    cs_have_out = p_cs_have.stdout + p_cs_have.stderr
+    check("install.ps1 -InstallCosign reuses an existing cosign",
+          p_cs_have.returncode == 0 and "cosign already present" in cs_have_out,
+          (p_cs_have.returncode, cs_have_out[-300:]))
 
     p_req = _ps(["-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst_req"), "-SkipPath",
                  "-SkipClaude", "-SkipCodex", "-RequireCcSwitch"], bare_env)

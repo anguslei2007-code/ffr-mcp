@@ -23,6 +23,15 @@
     Python 3.11+ (sqlite3 + tomllib) is needed only for steps that actually edit
     Codex or CC Switch; when both are absent or skipped, Python is not required.
 
+    Sigstore: the installer looks for a cosign binary (FFR_COSIGN or PATH).
+    When none is found it prints a notice and continues - `ffr update` then
+    verifies SHA-256 only and records sigstore=skipped. -InstallCosign installs
+    cosign for you (winget package Sigstore.Cosign when winget is available,
+    otherwise cosign-windows-amd64.exe from the latest GitHub release checked
+    against cosign_checksums.txt, placed in %LOCALAPPDATA%\Programs\cosign on
+    the user PATH), so `ffr update` also verifies the release's Sigstore
+    signature.
+
     Restart Claude Desktop / Codex afterwards to load the server.
 
 .PARAMETER Exe
@@ -64,6 +73,13 @@
     When a harness is missing, ask "Skip? [Y/n]" (default Y) instead of
     skipping silently. Never prompts unless this switch is passed.
 
+.PARAMETER InstallCosign
+    Install the Sigstore cosign CLI when it is not already available
+    (FFR_COSIGN or PATH): winget package Sigstore.Cosign first, falling back to
+    the official cosign-windows-amd64.exe verified against cosign_checksums.txt
+    in %LOCALAPPDATA%\Programs\cosign (added to the user PATH). With cosign
+    present, `ffr update` verifies the release's Sigstore signature.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File install.ps1 -Exe .\target\x86_64-pc-windows-msvc\release\ffr.exe -SkipCodex
 #>
@@ -82,7 +98,8 @@ param(
     [switch]$RequireCodex,
     [switch]$RequireCcSwitch,
     [switch]$Strict,
-    [switch]$PromptMissing
+    [switch]$PromptMissing,
+    [switch]$InstallCosign
 )
 
 $ErrorActionPreference = 'Stop'
@@ -114,6 +131,115 @@ function Confirm-SkipMissing([string]$What, [string]$Detail) {
     if ($null -eq $ans) { return $true }
     $a = $ans.Trim()
     return ($a -eq '' -or $a -match '^[Yy]')
+}
+
+function Find-Cosign {
+    # Mirrors ffr's own lookup (FFR_COSIGN env or a PATH entry named cosign /
+    # cosign.exe), plus the winget portable layout (cosign-windows-amd64.exe in
+    # its Links or Packages folder) and our download fallback dir, which may not
+    # be on this process's PATH yet.
+    if ($env:FFR_COSIGN) {
+        $p = $env:FFR_COSIGN.Trim().Trim('"')
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return $p }
+    }
+    foreach ($name in @('cosign', 'cosign-windows-amd64')) {
+        $c = Get-Command $name -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq 'Application' } | Select-Object -First 1
+        if ($c) { return $c.Source }
+    }
+    foreach ($p in @(
+            (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\cosign.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\cosign-windows-amd64.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\cosign\cosign.exe'))) {
+        if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+    }
+    $pkgs = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+    if (Test-Path -LiteralPath $pkgs -PathType Container) {
+        $hit = Get-ChildItem -LiteralPath $pkgs -Directory -Filter 'Sigstore.Cosign*' -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -File -Filter 'cosign*.exe' -ErrorAction SilentlyContinue } |
+            Select-Object -First 1
+        if ($hit) { return $hit.FullName }
+    }
+    return $null
+}
+
+function Add-UserPathDir([string]$Dir) {
+    $cur = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if ($null -eq $cur) { $cur = '' }
+    $normDir = $Dir.Trim().Trim('"').TrimEnd('\')
+    $entries = @()
+    if ($cur) { $entries = @($cur -split ';' | Where-Object { $_ -ne '' }) }
+    foreach ($e in $entries) {
+        if ($e.Trim().Trim('"').TrimEnd('\') -ieq $normDir) { return $false }
+    }
+    $newPath = (@($entries) + $Dir) -join ';'
+    if ($newPath.Length -gt 32767) { throw 'User PATH would exceed 32767 characters; cannot add cosign to PATH.' }
+    [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+    return $true
+}
+
+function Set-CosignCanonical([string]$Found) {
+    # ffr's updater looks for a file literally named cosign / cosign.exe on PATH
+    # (or FFR_COSIGN). The winget package installs cosign-windows-amd64.exe, so
+    # give it a canonical cosign.exe hard link (copy fallback) in a PATH folder.
+    if ((Split-Path -Leaf $Found) -ine 'cosign-windows-amd64.exe') { return $Found }
+    $dir = Join-Path $env:LOCALAPPDATA 'Programs\cosign'
+    $dst = Join-Path $dir 'cosign.exe'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
+    try {
+        New-Item -ItemType HardLink -Path $dst -Target $Found -ErrorAction Stop | Out-Null
+    } catch {
+        Copy-Item -LiteralPath $Found -Destination $dst -Force
+    }
+    $added = Add-UserPathDir $dir
+    if ($added) { Say "cosign linked as $dst (added to user PATH; new terminals only)" }
+    else { Say "cosign linked as $dst" }
+    return $dst
+}
+
+function Install-Cosign {
+    # 1) winget package Sigstore.Cosign (hash-verified by winget's own manifest).
+    $wg = Get-Command winget -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq 'Application' } | Select-Object -First 1
+    if ($wg) {
+        Say 'installing cosign via winget (Sigstore.Cosign) ...'
+        $wgArgs = @('install', '--id', 'Sigstore.Cosign', '-e', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity')
+        if ($env:HTTPS_PROXY) { $wgArgs += @('--proxy', $env:HTTPS_PROXY) }
+        & $wg.Source @wgArgs
+        if ($LASTEXITCODE -ne 0) { Say "winget exited with code $LASTEXITCODE" }
+        if (Find-Cosign) { return }
+        Say 'winget did not provide cosign; falling back to the GitHub release download ...'
+    }
+    # 2) Fallback: official release binary + SHA-256 from cosign_checksums.txt.
+    $base = 'https://github.com/sigstore/cosign/releases/latest/download'
+    $tmp = Join-Path $env:TEMP ('ffr-cosign-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    try {
+        $dl = Join-Path $tmp 'cosign-windows-amd64.exe'
+        $sums = Join-Path $tmp 'cosign_checksums.txt'
+        Say "downloading $base/cosign-windows-amd64.exe (about 190 MB) ..."
+        $iwr = @{ UseBasicParsing = $true; TimeoutSec = 600 }
+        if ($env:HTTPS_PROXY) { $iwr.Proxy = $env:HTTPS_PROXY }
+        Invoke-WebRequest -Uri "$base/cosign-windows-amd64.exe" -OutFile $dl @iwr
+        $iwr.TimeoutSec = 60
+        Invoke-WebRequest -Uri "$base/cosign_checksums.txt" -OutFile $sums @iwr
+        $want = $null
+        foreach ($line in (Get-Content -LiteralPath $sums)) {
+            $parts = $line.Trim() -split '\s+'
+            if ($parts.Count -ge 2 -and $parts[1] -ieq 'cosign-windows-amd64.exe') { $want = $parts[0].ToLower(); break }
+        }
+        if (-not $want) { throw 'cosign_checksums.txt has no entry for cosign-windows-amd64.exe' }
+        $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $dl).Hash.ToLower()
+        if ($got -ne $want) { throw "cosign checksum mismatch (expected $want, got $got)" }
+        $dir = Join-Path $env:LOCALAPPDATA 'Programs\cosign'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $dst = Join-Path $dir 'cosign.exe'
+        Copy-Item -LiteralPath $dl -Destination $dst -Force
+        $added = Add-UserPathDir $dir
+        if ($added) { Say "cosign installed: $dst (added to user PATH; new terminals only)" }
+        else { Say "cosign installed: $dst" }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Get-FfrVersion([string]$Path) {
@@ -370,6 +496,34 @@ if (-not $SkipCcSwitch) {
         $null = @(Invoke-InstallerPythonHelper -HelperArgs $cargs)
         if ($script:HelperExitCode -ne 0) { throw "CC Switch registration failed for $db" }
         Say "CC Switch updated and verified: $db  (ff -> $dest; enabled_codex = 1)"
+    }
+}
+
+# ---- 6. Sigstore cosign (optional) --------------------------------------------
+# `ffr update` verifies the release's Sigstore bundle (cosign verify-blob) when a
+# cosign binary is found (FFR_COSIGN or PATH); without it SHA-256 is still
+# verified and the result records `skipped`. -InstallCosign installs cosign:
+# winget package Sigstore.Cosign first, then the GitHub release binary checked
+# against cosign_checksums.txt, placed in %LOCALAPPDATA%\Programs\cosign (PATH).
+if ($InstallCosign) {
+    $cosign = Find-Cosign
+    if ($cosign) {
+        $canon = Set-CosignCanonical $cosign
+        if ($canon -ne $cosign) { Say "cosign already present: $cosign (canonical name: $canon)" }
+        else { Say "cosign already present: $cosign" }
+    } else {
+        Install-Cosign
+        $cosign = Find-Cosign
+        if (-not $cosign) { throw 'cosign installation did not produce a cosign binary (winget and the GitHub release download both failed)' }
+        $canon = Set-CosignCanonical $cosign
+        Say "cosign ready: $canon - 'ffr update' will verify the Sigstore release signature"
+    }
+} else {
+    $cosign = Find-Cosign
+    if ($cosign) {
+        Say "cosign found: $cosign - 'ffr update' will verify the Sigstore release signature"
+    } else {
+        Say "Sigstore: cosign not found - 'ffr update' will verify SHA-256 only; rerun with -InstallCosign (or: winget install --id Sigstore.Cosign -e) to verify release signatures"
     }
 }
 

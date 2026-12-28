@@ -178,9 +178,11 @@ The script will:
 
 Python 3.11+ (with `sqlite3` and `tomllib`) is required only for steps that actually edit Codex's config or CC Switch's database — when both are absent or skipped, the installer never looks for Python. If a target exists and Python is missing, the installer fails and suggests installing Python 3.11+ or passing `-SkipCodex` / `-SkipCcSwitch`.
 
+The installer also looks for a `cosign` binary (`FFR_COSIGN` or PATH) and prints a notice when none is found — `ffr update` then verifies SHA-256 only and records `sigstore: skipped`. Pass `-InstallCosign` to install cosign for you (winget package `Sigstore.Cosign` when winget is available, otherwise the official `cosign-windows-amd64.exe` checked against `cosign_checksums.txt`, placed in `%LOCALAPPDATA%\Programs\cosign` on PATH); `ffr update` then verifies the release signature automatically.
+
 Then restart Claude Desktop / Codex / CC Switch to load the server.
 
-Options: `-Exe <path>` (use this binary), `-NoBuild`, `-SkipClaude`, `-SkipCodex`, `-SkipCcSwitch`, `-SkipPath`, `-InstallDir <dir>`, `-ClaudeConfig <file>`, `-CodexConfig <file>`, `-CcSwitchDb <file>`, `-RequireClaude`, `-RequireCodex`, `-RequireCcSwitch`, `-Strict`, `-PromptMissing`. More installer details: [docs/SAFETY.md](docs/SAFETY.md#installer-installps1).
+Options: `-Exe <path>` (use this binary), `-NoBuild`, `-SkipClaude`, `-SkipCodex`, `-SkipCcSwitch`, `-SkipPath`, `-InstallDir <dir>`, `-ClaudeConfig <file>`, `-CodexConfig <file>`, `-CcSwitchDb <file>`, `-RequireClaude`, `-RequireCodex`, `-RequireCcSwitch`, `-Strict`, `-PromptMissing`, `-InstallCosign`. More installer details: [docs/SAFETY.md](docs/SAFETY.md#installer-installps1).
 
 <details>
 <summary>Deploy prompt (paste to your AI agent)</summary>
@@ -197,7 +199,7 @@ Deploy the ffr MCP server on this Windows machine.
    into Claude Desktop's claude_desktop_config.json, ~\.codex\config.toml and CC Switch's mcp_servers
    table (existing configs are backed up first; an existing [mcp_servers.ff] block is updated to the
    new path; do not remove or modify other MCP servers). Harnesses that are not installed are skipped
-   with a notice (exit code 0); add -Strict to make all three mandatory.
+   with a notice (exit code 0); add -Strict to make all three mandatory; add -InstallCosign to install Sigstore cosign for signature-verified updates.
 4. Verify the install output shows "ff 1.0.0-rust" (run: & "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version),
    and that the configs contain mcpServers.ff / [mcp_servers.ff] with command ...\ffr.exe, args ["mcp"]
    (and CC Switch shows ff enabled for Codex).
@@ -221,7 +223,7 @@ ffr update --force      # reinstall even when versions match
 ```
 
 - **Safe swap**: the manifest must name a bare exe filename, size is bounded (≤64 MiB), and size + SHA-256 are verified before the current binary is touched. The old binary stays as `ffr.exe.bak-<old-sha8>`; the new one is staged beside it and renamed into place (rolled back on failure). State lives in `%LOCALAPPDATA%\ffr\update.json` (override `FFR_UPDATE_STATE`), guarded by a lock. Downloads use the system `curl.exe`, honour the Windows system proxy (`HTTPS_PROXY`/`ALL_PROXY`) and pass `--ssl-no-revoke` while still validating TLS.
-- **Sigstore**: when `cosign` is available (`FFR_COSIGN` or `PATH`), the exe's `.sigstore.json` bundle is verified against this repository's release workflow identity (`https://github.com/taichiia/ffr-mcp/.github/workflows/release.yml@refs/tags/v*`, issuer `https://token.actions.githubusercontent.com`); `--sigstore` makes it mandatory. Without cosign, SHA-256 still runs and the result records `skipped`.
+- **Sigstore**: when `cosign` is available (`FFR_COSIGN` or `PATH`), the exe's `.sigstore.json` bundle is verified against this repository's release workflow identity (`https://github.com/taichiia/ffr-mcp/.github/workflows/release.yml@refs/tags/v*`, issuer `https://token.actions.githubusercontent.com`); `--sigstore` makes it mandatory. Without cosign, SHA-256 still runs and the result records `skipped`. `install.ps1 -InstallCosign` installs cosign (winget package `Sigstore.Cosign`, or the checksum-verified GitHub release binary) when it is missing.
 - **Background checks & MCP tool**: `ffr mcp` checks the manifest at most once per 24 h (4 s after startup, stderr notice only; opt out with `FFR_NO_UPDATE_CHECK=1`) — auto-apply is opt-in (`ffr update --auto on` or `FFR_AUTO_UPDATE=1`). The MCP `update` tool exposes the same actions. `FFR_UPDATE_BASE_URL` points at a mirror (`https://`, or localhost http for tests). An update replaces the exe on disk; restart your MCP client to load it.
 
 <details>
@@ -293,7 +295,7 @@ The full list — per-tool bounds, state/device-path rules, Job Object and EOF-c
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-146 checks covering MCP protocol negotiation and hardening (byte caps, truncation, cancellation, stdin-EOF cleanup), filesystem safety regressions, installer convergence and skip/require behaviour, self-update, and an FFI smoke pass. Needs a Windows desktop session; no admin rights required. The full list lives in [tests/test_ffr.py](tests/test_ffr.py) and the [CHANGELOG](CHANGELOG.md).
+150 checks covering MCP protocol negotiation and hardening (byte caps, truncation, cancellation, stdin-EOF cleanup), filesystem safety regressions, installer convergence and skip/require behaviour, self-update, and an FFI smoke pass. Needs a Windows desktop session; no admin rights required. The full list lives in [tests/test_ffr.py](tests/test_ffr.py) and the [CHANGELOG](CHANGELOG.md).
 
 ## Keywords / topics
 
