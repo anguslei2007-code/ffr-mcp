@@ -199,7 +199,7 @@ Python 3.11+（含 `sqlite3` 与 `tomllib`）只在确实需要编辑 Codex 配�
    Claude Desktop 的 claude_desktop_config.json、~\.codex\config.toml 以及 CC Switch 的
    mcp_servers 表（已有配置先备份；已有的 [mcp_servers.ff] 块会更新为新路径；不要删除或改动其它 MCP 服务器）。
    没安装的 harness 会打印提示后跳过（退出码 0）；要三个都强制存在就加 -Strict；要顺手装 Sigstore cosign 就加 -InstallCosign。
-4. 验证安装输出显示 "ff 1.0.1-rust"（& "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version），
+4. 验证安装输出显示 "ff 1.0.2-rust"（& "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version），
    并且配置里出现 mcpServers.ff / [mcp_servers.ff]，command 指向 …\ffr.exe、args 为 ["mcp"]
    （CC Switch 中 ff 也已对 Codex 启用）。
 5. 完成后提醒我完全退出并重启 Claude Desktop / Codex / CC Switch，然后确认 ff MCP 已连接且有 37 个工具

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — restart: relaunch helper breaks away from the run job
+## 1.0.2 — 2026-12-29 (restart: relaunch helper breaks away from the run job)
 
 - **`restart` relaunch fix**: when `ff restart` ran through `ff run` (e.g. the MCP `run` tool), the restarted app did not come back on its own: the `__relaunch` helper inherited the `run` tool's `KILL_ON_JOB_CLOSE` job and was terminated with it (and with the app being restarted) before its delay elapsed / before the `explorer.exe shell:AppsFolder\<AUMID>` activation of the packaged app completed. `winjob::Job` now sets `JOB_OBJECT_LIMIT_BREAKAWAY_OK` and `spawn_relaunch_helper` passes `CREATE_BREAKAWAY_FROM_JOB` (falling back to the old flags when the surrounding job forbids breakaway), so the helper and its explorer activation outlive the job.
 - **Tests**: `tests/test_ffr.py` is now **151 checks** (new: the `__relaunch` helper's child survives the `run` job ending).
