@@ -579,7 +579,8 @@ fn grep_one_file(p: &Path, g: &GrepCtx<'_>, scratch: &mut [u8], st: &mut GrepSta
         st.stop = true;
         return;
     }
-    let path_s = p.to_string_lossy().into_owned();
+    let path_cow = p.to_string_lossy();
+    let path_s: &str = &path_cow;
     let mut f = match File::open(p) {
         Ok(f) => f,
         Err(_) => return,
@@ -608,7 +609,7 @@ fn grep_one_file(p: &Path, g: &GrepCtx<'_>, scratch: &mut [u8], st: &mut GrepSta
     }
 
     if size > BIG {
-        grep_stream_file(f, size, &path_s, g, st);
+        grep_stream_file(f, size, path_s, g, st);
         return;
     }
 
@@ -619,7 +620,7 @@ fn grep_one_file(p: &Path, g: &GrepCtx<'_>, scratch: &mut [u8], st: &mut GrepSta
     // The head usually holds the whole file for small files: scan it in place
     // instead of copying into a fresh Vec and issuing another read.
     if hn as u64 >= size {
-        grep_scan_buffer(&scratch[..hn], g, &path_s, st);
+        grep_scan_buffer(&scratch[..hn], g, path_s, st);
         return;
     }
     let mut data: Vec<u8> = Vec::with_capacity(size as usize + 1);
@@ -635,10 +636,10 @@ fn grep_one_file(p: &Path, g: &GrepCtx<'_>, scratch: &mut [u8], st: &mut GrepSta
         if f.seek(SeekFrom::Start(0)).is_err() {
             return;
         }
-        grep_stream_file(f, size, &path_s, g, st);
+        grep_stream_file(f, size, path_s, g, st);
         return;
     }
-    grep_scan_buffer(&data, g, &path_s, st);
+    grep_scan_buffer(&data, g, path_s, st);
 }
 
 /// Files larger than BIG: stream line by line (text) or in raw chunks (binary).

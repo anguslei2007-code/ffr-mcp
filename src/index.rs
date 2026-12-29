@@ -265,8 +265,8 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
     let _cleanup = BuildCleanup { tmp: tmp.clone() };
     let conn = Connection::open(&tmp).map_err(|e| format!("ff index: {}", e))?;
     conn.execute_batch(
-        "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; \
-         PRAGMA cache_size=-131072; PRAGMA locking_mode=EXCLUSIVE;",
+        "PRAGMA page_size=8192; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; \
+         PRAGMA temp_store=MEMORY; PRAGMA cache_size=-131072; PRAGMA locking_mode=EXCLUSIVE;",
     )
     .map_err(|e| format!("ff index: {}", e))?;
     conn.execute_batch(&format!("{}; {}", SCHEMA_ENTRIES, SCHEMA_META))

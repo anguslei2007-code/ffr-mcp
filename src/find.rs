@@ -164,7 +164,8 @@ pub fn cmd_find(a: &Args, cx: &mut Ctx) -> CmdResult {
             };
             fd.scanned += 1;
             if let Some(ft) = &ftype {
-                if *ft != k.to_string() {
+                let ks = if k == 'd' { "d" } else { "f" };
+                if ft.as_str() != ks {
                     continue;
                 }
             }

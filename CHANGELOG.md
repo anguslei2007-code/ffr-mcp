@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — polish pass: index page size, find --ftype compare, grep path borrow
+
+- **`index` page size**: SQLite `PRAGMA page_size=8192` (default 4096) before schema creation — 15k-file index 75.2 → 73.5 ms (1.02×; equivalent Python sqlite build 27.8 → 24.3 ms).
+- **`find --ftype`**: compares the entry kind against `"d"` / `"f"` instead of allocating `k.to_string()` per scanned entry.
+- **`grep`**: `grep_one_file` borrows the lossy path (`to_string_lossy()` Cow) instead of allocating an owned `String` per file.
+- **Evaluated and not done** (measured on this host): a covering index for `big --db` / `recent --db` (query 1.5 → 0.13 ms, but index build insert cost doubles: 27 → 58 ms for 15k rows, so `index` gets ~2× slower to save ~1.4 ms per query); more than 8 grep worker threads (raw open+meta+read of 15k tiny files: 1316 ms serial, 309 ms on 8 threads, 326–514 ms on 16/32/48 threads — no scaling past 8, and grep already sits at ~1.25× of that raw syscall floor); chunk-parallel scanning of large single files was already dropped earlier (thread start-up vs scan saving).
+
 ## Unreleased — deep pass: native directory lister (NtQueryDirectoryFile) with size/mtime
 
 - **Native lister (`fsops::list_dir_entries`)**: the tree walkers (`report`, `big`, `recent`, `du`, `find`, `index`) and `ls` used `std::fs::read_dir` plus a per-entry `file_type()` / `metadata()` / `e.path()` round trip. On Windows the lister now opens the directory with `NtCreateFile` (`FILE_LIST_DIRECTORY | SYNCHRONIZE`) and reads entries with `NtQueryDirectoryFile(FileFullDirectoryInformation)` into a 64 KiB per-thread buffer: name, kind, reparse tag (the `EaSize` field carries it for reparse points: symlink `0xA000000C`, junction `0xA0000003`), size and last-write time come back together, in directory index order. Win32/`\\?\`/`\\.\`/UNC paths are translated to NT form (`\??\...`); the non-Windows fallback keeps the `std::fs::read_dir` loop. `DirEnt { name, kind: 'd'|'f'|'l', reparse_dir, size, mtime_ns }` reproduces `classify_entry` semantics exactly: symlinks and junctions (`l`) are skipped by the walkers, other reparse directories (`reparse_dir`) too, non-symlink reparse files stay files; `ls` shows `l` entries like std (junctions included) and follows them with `fs::metadata` for `--long`, other entries take size/mtime straight from the listing.
