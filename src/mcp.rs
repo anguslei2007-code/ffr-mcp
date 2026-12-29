@@ -116,8 +116,42 @@ fn batch_item(tool: &str, ok: bool, code: i32, text: &str, truncated: bool) -> V
     ])
 }
 
+/// Length of `serde_json`-escaped `s` in bytes, without the surrounding quotes
+/// (matches `py_json` / `serde_json::to_string` for strings).
+fn json_escaped_len(s: &str) -> usize {
+    let mut n = 0usize;
+    for &b in s.as_bytes() {
+        n += match b {
+            b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 2,
+            0x00..=0x1f => 6, // \u00XX
+            _ => 1,
+        };
+    }
+    n
+}
+
 fn batch_item_len(tool: &str, ok: bool, code: i32, text: &str, truncated: bool) -> usize {
-    py_json(&batch_item(tool, ok, code, text, truncated)).len()
+    // Same bytes as py_json(&batch_item(..)).len(), computed without building
+    // or serializing a Value: the text can be megabytes and fit_batch_text()
+    // calls this in a binary-search loop. Template:
+    // {"tool": "T", "ok": B, "code": C, "text": "X", "truncated": D}
+    const TEMPLATE: usize = 57; // everything except T/X/C and B/D
+    let bool_len = |b: bool| if b { 4 } else { 5 };
+    let mut code_len = 1usize; // digit
+    let mut v = code.unsigned_abs();
+    while v >= 10 {
+        v /= 10;
+        code_len += 1;
+    }
+    if code < 0 {
+        code_len += 1;
+    }
+    TEMPLATE
+        + json_escaped_len(tool)
+        + json_escaped_len(text)
+        + code_len
+        + bool_len(ok)
+        + bool_len(truncated)
 }
 
 fn batch_doc(results: Vec<Value>, truncated: bool) -> Value {
@@ -1089,7 +1123,7 @@ fn read_line_limited(
                     LineRead::Line
                 });
             }
-            let pos = available.iter().position(|b| *b == b'\n');
+            let pos = memchr::memchr(b'\n', available);
             let n = pos.map(|p| p + 1).unwrap_or(available.len());
             let fits = buf.len() + n <= limit;
             if fits {
@@ -1114,7 +1148,7 @@ fn read_line_limited(
                     if a2.is_empty() {
                         return Ok(LineRead::TooLong);
                     }
-                    match a2.iter().position(|b| *b == b'\n') {
+                    match memchr::memchr(b'\n', a2) {
                         Some(p) => (p + 1, true),
                         None => (a2.len(), false),
                     }
@@ -1340,4 +1374,35 @@ pub fn cmd_tools(a: &Args, cx: &mut Ctx) -> crate::util::CmdResult {
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_item_len_matches_serialized_len() {
+        let samples = [
+            ("ls", true, 0, "", false),
+            ("grep", true, 0, "a\tb\nc\"d\\e", true),
+            ("x", false, -1, "中文文本 emoji 😀", false),
+            (
+                "tool\"name\\",
+                false,
+                -2147483648,
+                "ctrl\u{1}char\u{1f}del\u{7f}",
+                true,
+            ),
+            ("b", true, 123456789, "plain", false),
+        ];
+        for (tool, ok, code, text, trunc) in samples {
+            assert_eq!(
+                batch_item_len(tool, ok, code, text, trunc),
+                py_json(&batch_item(tool, ok, code, text, trunc)).len(),
+                "tool={:?} text={:?}",
+                tool,
+                text
+            );
+        }
+    }
 }

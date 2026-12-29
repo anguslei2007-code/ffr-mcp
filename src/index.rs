@@ -165,6 +165,10 @@ fn index_emit_rows(
         }
         batch.push((p, kk, s, m));
         if batch.len() >= 5000 {
+            // `entries` is a WITHOUT ROWID table keyed by path: inserting each
+            // batch in path order turns scattered B-tree page inserts into a
+            // mostly ascending sweep.
+            batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             for (p, kk, s, m) in batch.drain(..) {
                 ins.execute(params![p, kk, s, m])
                     .map_err(|e| format!("ff index: {}", e))?;
@@ -295,7 +299,7 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut batch: Vec<(String, i64, i64, i64)> = Vec::new();
     let mut stack: Vec<String> = vec![root.clone()];
     let mut ins = conn
-        .prepare("INSERT OR REPLACE INTO entries VALUES (?,?,?,?)")
+        .prepare("INSERT INTO entries VALUES (?,?,?,?)")
         .map_err(|e| format!("ff index: {}", e))?;
     conn.execute_batch("BEGIN")
         .map_err(|e| format!("ff index: {}", e))?;
@@ -416,6 +420,7 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
             return Err("ff index: cancelled".to_string());
         }
     }
+    batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     for (p, kk, s, m) in batch.drain(..) {
         ins.execute(params![p, kk, s, m])
             .map_err(|e| format!("ff index: {}", e))?;
@@ -1246,10 +1251,41 @@ pub fn db_find(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut rows: Vec<Value> = Vec::new();
     let mut truncated = false;
     {
-        let mut stmt = conn
-            .prepare("SELECT path, kind, size, mtime FROM entries ORDER BY path")
+        // Push the kind / size / age filters into SQLite so non-matching rows
+        // are dropped inside the scan (the basename glob stays in Rust). The
+        // checks in the loop below remain as the authoritative filter: size
+        // bounds only apply to files (kind != 1), and age applies to both kinds.
+        let mut conds: Vec<&str> = Vec::new();
+        let mut qargs: Vec<i64> = Vec::new();
+        if let Some(ft) = &ftype {
+            match ft.as_str() {
+                "d" => conds.push("kind = 1"),
+                "f" => conds.push("kind != 1"),
+                _ => conds.push("0"),
+            }
+        }
+        if min_size != 0.0 {
+            conds.push("(kind = 1 OR size >= ?)");
+            qargs.push(minb);
+        }
+        if let Some(mb) = maxb {
+            conds.push("(kind = 1 OR size <= ?)");
+            qargs.push(mb);
+        }
+        if let Some(c) = cutoff {
+            conds.push("mtime >= ?");
+            qargs.push(c as i64);
+        }
+        let mut sql = String::from("SELECT path, kind, size, mtime FROM entries");
+        if !conds.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conds.join(" AND "));
+        }
+        sql.push_str(" ORDER BY path");
+        let mut stmt = conn.prepare(&sql).map_err(|e| format!("ff: {}", e))?;
+        let mut rs = stmt
+            .query(rusqlite::params_from_iter(qargs.iter()))
             .map_err(|e| format!("ff: {}", e))?;
-        let mut rs = stmt.query([]).map_err(|e| format!("ff: {}", e))?;
         let mut rix = 0usize;
         while let Ok(Some(x)) = rs.next() {
             rix += 1;

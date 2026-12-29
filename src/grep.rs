@@ -21,8 +21,13 @@ const GREP_PAR_MIN: usize = 64;
 const PAR_AC_MIN: usize = 8 * 1024 * 1024;
 
 fn is_literal_pattern(pat: &str) -> bool {
-    // same definition as Python's re.escape(p) == p (Python 3.7+ escape set)
-    const SPECIALS: &str = "()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c";
+    // Characters that are special to the regex engine we would otherwise use.
+    // Python's re.escape also escapes space, '-', '&', '~', '#', \t and other
+    // control whitespace, but those are plain literals in a regex — treating
+    // them as metacharacters used to force common patterns like
+    // "connection reset" or "2026-12-28" onto the slower regex compile+match
+    // path instead of the memmem / Aho-Corasick literal scanners.
+    const SPECIALS: &str = "()[]{}?*+|^$.\\";
     !pat.chars().any(|c| SPECIALS.contains(c))
 }
 

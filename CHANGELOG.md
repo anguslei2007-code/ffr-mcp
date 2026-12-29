@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — algorithm pass: MCP batch length budget, index insert order, grep literal classification
+
+- **MCP `batch` size budget is now analytic**: `batch_item_len` used to build a `Value` and serialize the whole text via `py_json` just to measure it (called repeatedly in `fit_batch_text`'s binary search); it now computes the exact escaped length arithmetically, unit-tested against `py_json`. Measured with a 30 × 1.4 MB batch: 359 → 259 ms (1.38×), byte-identical output.
+- **`index` insert order**: rows are inserted with plain `INSERT` (fresh temp DB, no `OR REPLACE`) and each 5000-row batch is sorted by path first, so the `WITHOUT ROWID` (path-keyed) B-tree fills mostly in key order (15k-file tree: 69.4 → 65.8 ms, 1.05×).
+- **`find --db` predicate pushdown**: `--type` / `--min-size` / `--max-size` / `--days` are translated into SQL `WHERE` conditions (size bounds only apply to files) so SQLite drops non-matching rows before they cross into Rust; the basename glob stays in Rust and the per-row checks remain authoritative.
+- **grep literal classification**: patterns containing space, `-`, `&`, `~`, `#` or control whitespace are plain literals for a regex too, so they now take the memmem / Aho-Corasick literal path instead of compiling a regex. Output identical; wall time unchanged within noise on this host (the regex engine already optimises literal patterns).
+- **Newline scans use `memchr`**: `read_line_bounded` and the MCP request reader use `memchr::memchr` instead of `iter().position`.
+- **Tried and dropped**: an ASCII two-pointer wildcard matcher fast path for `Glob` (no character classes) — measured 0.96–1.04× on `find` workloads, i.e. no better than the regex, so `Glob` stays regex-only.
+
 ## 1.0.2 — 2026-12-29 (restart: relaunch helper breaks away from the run job)
 
 - **`restart` relaunch fix**: when `ff restart` ran through `ff run` (e.g. the MCP `run` tool), the restarted app did not come back on its own: the `__relaunch` helper inherited the `run` tool's `KILL_ON_JOB_CLOSE` job and was terminated with it (and with the app being restarted) before its delay elapsed / before the `explorer.exe shell:AppsFolder\<AUMID>` activation of the packaged app completed. `winjob::Job` now sets `JOB_OBJECT_LIMIT_BREAKAWAY_OK` and `spawn_relaunch_helper` passes `CREATE_BREAKAWAY_FROM_JOB` (falling back to the old flags when the surrounding job forbids breakaway), so the helper and its explorer activation outlive the job.

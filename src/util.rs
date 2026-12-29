@@ -198,7 +198,7 @@ pub fn read_line_bounded<R: std::io::BufRead>(
         if avail.is_empty() {
             break;
         }
-        let nl = avail.iter().position(|&b| b == b'\n');
+        let nl = memchr::memchr(b'\n', avail);
         let n = nl.map(|p| p + 1).unwrap_or(avail.len());
         if buf.len() < limit {
             let take = std::cmp::min(n, limit - buf.len());
