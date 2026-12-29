@@ -201,7 +201,13 @@ pub mod imp {
         let max = max_raw as usize;
         let json = a.flag("json");
         let mut rows: Vec<Value> = Vec::new();
-        let mut events: Vec<HANDLE> = vec![std::ptr::null_mut(); 32];
+        let mut events: Vec<HANDLE> = vec![std::ptr::null_mut(); 256];
+        // Render / format buffers are reused across events: EvtRender and
+        // EvtFormatMessage are called directly and only re-sized (and retried)
+        // when the previous buffer was too small, instead of a size-probe call
+        // per event.
+        let mut rbuf: Vec<u8> = vec![0u8; 8192];
+        let mut mbuf: Vec<u16> = vec![0u16; 512];
         let mut count_total = 0usize;
         let mut pubm_cache: std::collections::HashMap<String, HANDLE> =
             std::collections::HashMap::new();
@@ -211,7 +217,11 @@ pub mod imp {
                 break;
             }
             let mut returned: u32 = 0;
-            let ok = unsafe { EvtNext(hq, 32, events.as_mut_ptr(), 200, 0, &mut returned) };
+            // Pull at most what is still needed (clamped to the buffer): asking
+            // for 256 events when --max is small makes the Event Log service
+            // materialize handles that are closed unused.
+            let want = (max - count_total).clamp(1, events.len()) as u32;
+            let ok = unsafe { EvtNext(hq, want, events.as_mut_ptr(), 200, 0, &mut returned) };
             if ok == 0 || returned == 0 {
                 if ok == 0 {
                     let err = unsafe { GetLastError() };
@@ -233,40 +243,49 @@ pub mod imp {
                 if count_total < max {
                     let mut used: u32 = 0;
                     let mut props: u32 = 0;
-                    // first call with size 0 -> ERROR_INSUFFICIENT_BUFFER (122), size filled
-                    unsafe {
+                    let mut r = unsafe {
                         EvtRender(
                             std::ptr::null_mut(),
                             ev,
                             1, /*EVENT_XML*/
-                            0,
-                            std::ptr::null_mut(),
+                            rbuf.len() as u32,
+                            rbuf.as_mut_ptr() as *mut c_void,
                             &mut used,
                             &mut props,
                         )
                     };
-                    let size: u32 = used + 2;
-                    let mut buf = vec![0u8; size as usize];
-                    let r = unsafe {
-                        EvtRender(
-                            std::ptr::null_mut(),
-                            ev,
-                            1,
-                            size,
-                            buf.as_mut_ptr() as *mut c_void,
-                            &mut used,
-                            &mut props,
-                        )
-                    };
+                    if r == 0 {
+                        let err = unsafe { GetLastError() };
+                        // ERROR_INSUFFICIENT_BUFFER (122): `used` holds the size.
+                        if err == 122 && used > 0 && (used as usize) < (1 << 24) {
+                            let want = used as usize + 2;
+                            if rbuf.len() < want {
+                                rbuf.resize(want, 0);
+                            }
+                            used = 0;
+                            props = 0;
+                            r = unsafe {
+                                EvtRender(
+                                    std::ptr::null_mut(),
+                                    ev,
+                                    1,
+                                    rbuf.len() as u32,
+                                    rbuf.as_mut_ptr() as *mut c_void,
+                                    &mut used,
+                                    &mut props,
+                                )
+                            };
+                        }
+                    }
                     let xml = if r != 0 {
-                        String::from_utf16_lossy(&utf16_from_bytes(&buf[..used as usize]))
+                        utf16_lossy(&rbuf[..(used as usize).min(rbuf.len())])
                     } else {
                         String::new()
                     };
                     let (rec, tm, lvl, eid, prov, ch) = parse_event_xml(&xml);
                     let mut msg = String::new();
                     if a.flag("messages") {
-                        msg = format_message(ev, &prov, &mut pubm_cache);
+                        msg = format_message(ev, &prov, &mut pubm_cache, &mut mbuf);
                     }
                     rows.push(obj(vec![
                         ("time", vs_owned(tm)),
@@ -275,7 +294,7 @@ pub mod imp {
                         ("level", jnum_i(lvl)),
                         ("provider", vs_owned(prov)),
                         ("channel", vs_owned(ch)),
-                        ("message", vs_owned(msg.clone())),
+                        ("message", vs_owned(msg)),
                     ]));
                 }
                 unsafe { EvtClose(ev) };
@@ -319,35 +338,78 @@ pub mod imp {
         Ok(0)
     }
 
-    fn utf16_from_bytes(b: &[u8]) -> Vec<u16> {
-        let mut v = Vec::with_capacity(b.len() / 2);
-        for ch in b.chunks_exact(2) {
-            v.push(u16::from_le_bytes([ch[0], ch[1]]));
-        }
-        v
+    /// Decode UTF-16LE bytes to a String without an intermediate Vec<u16>;
+    /// unpaired surrogates become U+FFFD (same as String::from_utf16_lossy).
+    fn utf16_lossy(b: &[u8]) -> String {
+        char::decode_utf16(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])))
+            .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
     }
 
-    fn tag_text(xml: &str, tag: &str) -> Option<String> {
-        let open = format!("<{}>", tag);
-        let close = format!("</{}>", tag);
-        let i = xml.find(&open)? + open.len();
-        let j = xml[i..].find(&close)? + i;
-        Some(xml[i..j].to_string())
+    /// Text between the first `<tag>` and the following `</tag>`; borrowed.
+    fn tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+        let b = xml.as_bytes();
+        let mut from = 0usize;
+        let i = loop {
+            let k = xml[from..].find(tag)? + from;
+            if k > 0 && b[k - 1] == b'<' && b.get(k + tag.len()) == Some(&b'>') {
+                break k;
+            }
+            from = k + 1;
+        };
+        let start = i + tag.len() + 1;
+        let mut from = start;
+        let j = loop {
+            let k = xml[from..].find(tag)? + from;
+            if k >= 2 && b[k - 1] == b'/' && b[k - 2] == b'<' && b.get(k + tag.len()) == Some(&b'>')
+            {
+                break k;
+            }
+            from = k + 1;
+        };
+        let end = j - 2;
+        if end < start {
+            return Some("");
+        }
+        Some(&xml[start..end])
     }
 
-    fn tag_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
-        let i = xml.find(&format!("<{}", tag))?;
-        let seg = &xml[i..xml[i..].find('>')? + i];
-        // EvtRender(EVENT_XML) emits single-quoted attributes (Name='...' SystemTime='...'),
-        // so accept both quote styles.
-        let a = format!("{}=", attr);
-        let k = seg.find(&a)? + a.len();
-        let q = *seg.as_bytes().get(k)?;
-        if q != b'\'' && q != b'"' {
-            return None;
+    fn tag_attr<'a>(xml: &'a str, tag: &str, attr: &str) -> Option<&'a str> {
+        let b = xml.as_bytes();
+        let mut from = 0usize;
+        let (seg_start, seg_end) = loop {
+            let k = xml[from..].find(tag)? + from;
+            let next = b.get(k + tag.len());
+            if k > 0
+                && b[k - 1] == b'<'
+                && matches!(
+                    next,
+                    Some(b' ') | Some(b'>') | Some(b'/') | Some(b'\t') | Some(b'\r') | Some(b'\n')
+                )
+            {
+                // EvtRender(EVENT_XML) emits single-quoted attributes; accept both.
+                let gt = xml[k..].find('>')? + k;
+                break (k + tag.len(), gt);
+            }
+            from = k + 1;
+        };
+        let seg = &xml[seg_start..seg_end];
+        let sb = seg.as_bytes();
+        let mut f2 = 0usize;
+        loop {
+            let k = seg[f2..].find(attr)? + f2;
+            let before_ok = k == 0 || matches!(sb[k - 1], b' ' | b'\t' | b'\r' | b'\n');
+            if before_ok && sb.get(k + attr.len()) == Some(&b'=') {
+                let q = *sb.get(k + attr.len() + 1)?;
+                if q != b'\'' && q != b'"' {
+                    return None;
+                }
+                let vs = k + attr.len() + 2;
+                let e = seg[vs..].find(q as char)? + vs;
+                return Some(&seg[vs..e]);
+            }
+            f2 = k + 1;
         }
-        let e = seg[k + 1..].find(q as char)? + k + 1;
-        Some(seg[k + 1..e].to_string())
     }
 
     /// Extract System fields from Event XML (order-independent, tolerant of namespaces).
@@ -365,18 +427,22 @@ pub mod imp {
         let lvl = tag_text(sys, "Level")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let tm = tag_attr(sys, "TimeCreated", "SystemTime").unwrap_or_default();
-        let prov = tag_attr(sys, "Provider", "Name").unwrap_or_default();
-        let ch = tag_text(sys, "Channel").unwrap_or_default();
+        let tm = tag_attr(sys, "TimeCreated", "SystemTime")
+            .unwrap_or("")
+            .to_string();
+        let prov = tag_attr(sys, "Provider", "Name").unwrap_or("").to_string();
+        let ch = tag_text(sys, "Channel").unwrap_or("").to_string();
         (rec, tm, lvl, eid, prov, ch)
     }
 
     /// Format one event's message. Publisher metadata handles are cached per
-    /// provider across events (opening one per event dominated `--messages`).
+    /// provider across events (opening one per event dominated `--messages`);
+    /// `buf` is reused across events too (single call when it is large enough).
     fn format_message(
         ev: HANDLE,
         provider: &str,
         pubm_cache: &mut std::collections::HashMap<String, HANDLE>,
+        buf: &mut Vec<u16>,
     ) -> String {
         unsafe {
             let pubm = match pubm_cache.get(provider).copied() {
@@ -398,23 +464,7 @@ pub mod imp {
                 return String::new();
             }
             let mut used: u32 = 0;
-            // EvtFormatMessage(Event=1): first call with size 0 gets required size (error 15029/~ERROR_INSUFFICIENT_BUFFER)
-            let _ = EvtFormatMessage(
-                pubm,
-                ev,
-                0,
-                0,
-                std::ptr::null(),
-                1,
-                0,
-                std::ptr::null_mut(),
-                &mut used,
-            );
-            if used == 0 {
-                return String::new();
-            }
-            let mut buf = vec![0u16; used as usize + 2];
-            let r = EvtFormatMessage(
+            let mut r = EvtFormatMessage(
                 pubm,
                 ev,
                 0,
@@ -425,9 +475,32 @@ pub mod imp {
                 buf.as_mut_ptr(),
                 &mut used,
             );
+            if r == 0 {
+                // Too small (error 15029 / ~ERROR_INSUFFICIENT_BUFFER): `used`
+                // holds the required size in characters; grow and retry once.
+                if used == 0 || (used as usize) > (1 << 20) {
+                    return String::new();
+                }
+                let want = used as usize + 2;
+                if buf.len() < want {
+                    buf.resize(want, 0);
+                }
+                used = 0;
+                r = EvtFormatMessage(
+                    pubm,
+                    ev,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    1,
+                    buf.len() as u32,
+                    buf.as_mut_ptr(),
+                    &mut used,
+                );
+            }
             if r != 0 {
                 // `used` includes the terminating NUL(s); trim them.
-                String::from_utf16_lossy(&buf[..used as usize])
+                String::from_utf16_lossy(&buf[..(used as usize).min(buf.len())])
                     .trim_end_matches('\0')
                     .to_string()
             } else {
@@ -872,6 +945,30 @@ pub mod imp {
         }
     }
 
+    /// Fetch a GetExtendedTcpTable table into the reused `buf`: try the current
+    /// capacity first, grow (and retry) only when Windows reports
+    /// ERROR_INSUFFICIENT_BUFFER (122) with the required size. Returns false
+    /// when the table is unavailable (rc != 0).
+    fn tcp_table(buf: &mut Vec<u8>, af: u32, class: u32) -> bool {
+        if buf.len() < 4096 {
+            buf.resize(4096, 0);
+        }
+        let mut tries = 0;
+        loop {
+            let mut size: u32 = buf.len() as u32;
+            let rc = unsafe { GetExtendedTcpTable(buf.as_mut_ptr(), &mut size, 0, af, class, 0) };
+            if rc == 0 {
+                return true;
+            }
+            if rc == 122 && size as usize > buf.len() && tries < 4 {
+                buf.resize(size as usize + 64, 0);
+                tries += 1;
+                continue;
+            }
+            return false;
+        }
+    }
+
     pub fn cmd_net(a: &Args, cx: &mut Ctx) -> CmdResult {
         let json = a.flag("json");
         let want = if a.flag("listen") {
@@ -884,19 +981,16 @@ pub mod imp {
         let mut pcache: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
         // TCP_TABLE_OWNER_PID_LISTENER = 3 ; TCP_TABLE_OWNER_PID_ALL = 5 ; AF_INET = 2
         let mut rows: Vec<Value> = Vec::new();
+        let mut tbuf: Vec<u8> = Vec::new();
         let classes: &[(u32, &str)] = &[(3, "listen"), (5, "conn")];
         for &(class, kind) in classes {
             if !want.is_empty() && want != "tcp" && want != kind && want != "all" {
                 continue;
             }
             // ---- IPv4: AF_INET (2), MIB_TCPTABLE_OWNER_PID ----
-            let mut size: u32 = 0;
-            unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, 2, class, 0) };
-            if size > 0 {
-                let mut buf = vec![0u8; size as usize + 64];
-                let rc =
-                    unsafe { GetExtendedTcpTable(buf.as_mut_ptr(), &mut size, 0, 2, class, 0) };
-                if rc == 0 {
+            if tcp_table(&mut tbuf, 2, class) {
+                let buf = &tbuf;
+                {
                     let n = unsafe { *(buf.as_ptr() as *const u32) } as usize;
                     let base = unsafe { buf.as_ptr().add(4) };
                     // MIB_TCPROW_OWNER_PID: state(4) localaddr(4) localport(4) remoteaddr(4) remoteport(4) pid(4)
@@ -950,13 +1044,9 @@ pub mod imp {
             }
 
             // ---- IPv6: AF_INET6 (23), MIB_TCP6TABLE_OWNER_PID (same class ids) ----
-            let mut size6: u32 = 0;
-            unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size6, 0, 23, class, 0) };
-            if size6 > 0 {
-                let mut buf6 = vec![0u8; size6 as usize + 64];
-                let rc6 =
-                    unsafe { GetExtendedTcpTable(buf6.as_mut_ptr(), &mut size6, 0, 23, class, 0) };
-                if rc6 == 0 {
+            if tcp_table(&mut tbuf, 23, class) {
+                let buf6 = &tbuf;
+                {
                     let n6 = unsafe { *(buf6.as_ptr() as *const u32) } as usize;
                     let base6 = unsafe { buf6.as_ptr().add(4) };
                     // MIB_TCP6ROW_OWNER_PID: ucLocalAddr(16) dwLocalScopeId(4) dwLocalPort(4)

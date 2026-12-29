@@ -309,6 +309,21 @@ fn resume_process(_child: &std::process::Child) -> bool {
     true
 }
 
+/// Block until the child handle is signaled (process exited) or `ms` elapses.
+/// The caller re-checks timeout / cancellation after each wake-up.
+#[cfg(windows)]
+fn wait_child_h(child: &std::process::Child, ms: u32) {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(h: *mut std::ffi::c_void, ms: u32) -> u32;
+    }
+    let h = child.as_raw_handle();
+    unsafe {
+        WaitForSingleObject(h, ms);
+    }
+}
+
 fn run_captured(
     mut cmd: Command,
     stdin_data: Option<Vec<u8>>,
@@ -387,6 +402,20 @@ fn run_captured(
                     cancelled = true;
                     break;
                 }
+                // Block on the child handle until it exits (or ≤20 ms / the
+                // deadline) instead of a 2 ms sleep poll: short commands lose the
+                // polling delay, long ones stop waking 500×/s.
+                #[cfg(windows)]
+                {
+                    let mut ms: u32 = 20;
+                    if let Some(dl) = deadline {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        let rem_ms = rem.as_millis().min(u32::MAX as u128) as u32;
+                        ms = ms.min(rem_ms.max(1));
+                    }
+                    wait_child_h(&child, ms);
+                }
+                #[cfg(not(windows))]
                 thread::sleep(Duration::from_millis(2));
             }
             Err(_) => break,

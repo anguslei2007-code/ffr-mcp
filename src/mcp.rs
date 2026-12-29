@@ -96,11 +96,13 @@ fn cap_result(text: String, produced: Option<u64>) -> String {
         s.truncate(cut);
     }
     if over || produced.is_some() {
+        use std::fmt::Write as _;
         let p = produced.unwrap_or(orig as u64).max(s.len() as u64);
-        s.push_str(&format!(
+        let _ = write!(
+            s,
             "\n[ffr-mcp: output truncated: {} bytes produced, showing at most {} bytes; narrow the request]",
             p, MAX_RESULT_BYTES
-        ));
+        );
     }
     s
 }
@@ -822,11 +824,9 @@ fn conv_generic(name: &str, d: &Value) -> Result<Args, String> {
 
 // `batch` tool: several tool calls in one MCP round trip.
 fn batch_tool(arguments: &Value) -> (String, bool, i32) {
-    let calls = arguments
-        .get("calls")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let Some(calls) = arguments.get("calls").and_then(|v| v.as_array()) else {
+        return ("batch: calls[] is empty".to_string(), true, 1);
+    };
     if calls.is_empty() {
         return ("batch: calls[] is empty".to_string(), true, 1);
     }
@@ -865,15 +865,15 @@ fn batch_tool(arguments: &Value) -> (String, bool, i32) {
     for (i, c) in calls.iter().enumerate() {
         let tool = c.get("tool").and_then(|v| v.as_str()).unwrap_or("");
         let tool_s = &tool_names[i];
+        let empty_args = Value::Object(Map::new());
         let args = c
             .get("args")
             .or_else(|| c.get("arguments"))
-            .cloned()
-            .unwrap_or(Value::Object(Map::new()));
+            .unwrap_or(&empty_args);
         let (text, is_err, code) = if tool == "batch" {
             ("batch: nested batch not allowed".to_string(), true, 1)
         } else {
-            call_tool(tool, &args)
+            call_tool(tool, args)
         };
         if is_err {
             any_err = true;
@@ -950,17 +950,26 @@ pub fn call_tool(name: &str, arguments: &Value) -> (String, bool, i32) {
     } else {
         None
     };
-    let o = String::from_utf8_lossy(&out.buf).into_owned();
-    let e = String::from_utf8_lossy(&err.buf).into_owned();
+    let o = match String::from_utf8(out.buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    let e = match String::from_utf8(err.buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
     match res {
         Ok(code) => {
-            let mut text = o.trim_end_matches('\n').to_string();
-            let errs = e.trim_matches('\n').to_string();
+            // Trim in place: no second copy of the (possibly multi-MB) result.
+            let mut text = o;
+            let n = text.trim_end_matches('\n').len();
+            text.truncate(n);
+            let errs = e.trim_matches('\n');
             if !errs.is_empty() {
                 if !text.is_empty() {
                     text.push('\n');
                 }
-                text.push_str(&errs);
+                text.push_str(errs);
             }
             (cap_result(text, produced), false, code)
         }
@@ -1053,11 +1062,9 @@ fn handle(msg: &Value) -> Option<Value> {
                 .and_then(|p| p.get("name"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let arguments = params
-                .and_then(|p| p.get("arguments"))
-                .cloned()
-                .unwrap_or(Value::Object(Map::new()));
-            let (text, is_err, _code) = call_tool(name, &arguments);
+            let empty = Value::Object(Map::new());
+            let arguments = params.and_then(|p| p.get("arguments")).unwrap_or(&empty);
+            let (text, is_err, _code) = call_tool(name, arguments);
             let res = obj(vec![
                 (
                     "content",
@@ -1090,9 +1097,12 @@ fn handle(msg: &Value) -> Option<Value> {
 }
 
 fn write_msg(v: &Value) {
+    let mut s = String::new();
+    crate::util::py_json_into(v, &mut s);
+    s.push('\n');
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    let _ = writeln!(out, "{}", py_json(v));
+    let _ = out.write_all(s.as_bytes());
     let _ = out.flush();
 }
 
@@ -1281,7 +1291,9 @@ pub fn run_mcp_server() -> i32 {
                 }
                 map.insert(key.clone(), token.clone());
             }
-            let msg2 = msg.clone();
+            // Move the parsed request into the worker (no deep clone of a
+            // possibly multi-MB arguments value).
+            let msg2 = Arc::new(msg);
             let inflight2 = inflight.clone();
             let worker = thread::spawn(move || {
                 CANCEL_FLAG.with(|c| *c.borrow_mut() = Some(token.clone()));

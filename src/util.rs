@@ -312,8 +312,20 @@ fn unix_to_filetime(secs: i64) -> Option<FileTime> {
 
 /// Local wall-clock text for a Unix timestamp, e.g. "2026-12-26 17:00:00".
 /// Uses the Win32 time-zone APIs so DST rules match the system (no chrono dep).
+/// Fast path: when the current zone has no DST rule (fixed offset, e.g. China
+/// Standard Time) the local time is pure arithmetic; DST zones use the API.
 #[cfg(windows)]
 pub fn tstr(secs: i64) -> String {
+    if let Some(off) = tz_fixed_offset() {
+        if let Some(s) = tstr_fixed(secs, off) {
+            return s;
+        }
+    }
+    tstr_api(secs)
+}
+
+#[cfg(windows)]
+fn tstr_api(secs: i64) -> String {
     let Some(ft) = unix_to_filetime(secs) else {
         return "-".to_string();
     };
@@ -335,14 +347,113 @@ pub fn tstr(secs: i64) -> String {
         if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut loc) == 0 {
             return "-".to_string();
         }
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            loc.year, loc.month, loc.day, loc.hour, loc.minute, loc.second
+        fmt_ymdhms(
+            loc.year as i32,
+            loc.month as u32,
+            loc.day as u32,
+            loc.hour as u32,
+            loc.minute as u32,
+            loc.second as u32,
         )
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TzInfo {
+    bias: i32,
+    standard_name: [u16; 32],
+    standard_date: SystemTime,
+    standard_bias: i32,
+    daylight_name: [u16; 32],
+    daylight_date: SystemTime,
+    daylight_bias: i32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTimeZoneInformation(lpTimeZoneInformation: *mut TzInfo) -> u32;
+}
+
+/// Seconds to add to UTC to get local time when the current zone is a fixed
+/// offset (no DST rule). `None` for DST zones (callers use the Win32 API) or
+/// when the zone cannot be queried. Re-queried every 65536 calls so a mid-run
+/// time-zone change is eventually picked up.
+#[cfg(windows)]
+fn tz_fixed_offset() -> Option<i64> {
+    use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+    static OFF: AtomicI64 = AtomicI64::new(i64::MIN);
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let cur = OFF.load(Ordering::Relaxed);
+    if cur != i64::MIN && CALLS.fetch_add(1, Ordering::Relaxed) & 0xffff != 0 {
+        return if cur == i64::MAX { None } else { Some(cur) };
+    }
+    let mut tz: TzInfo = unsafe { std::mem::zeroed() };
+    let r = unsafe { GetTimeZoneInformation(&mut tz) };
+    // standard_date.month == 0: the zone has no DST rule. Otherwise fall back to
+    // the API (DST transition rules are not evaluated arithmetically here).
+    let off = if r != 0xffff_ffff && tz.standard_date.month == 0 {
+        // UTC = local + bias (+ standard_bias); local = UTC - that
+        -((tz.bias as i64) + (tz.standard_bias as i64)) * 60
+    } else {
+        i64::MAX
+    };
+    OFF.store(off, Ordering::Relaxed);
+    if off == i64::MAX {
+        None
+    } else {
+        Some(off)
+    }
+}
+
+/// Arithmetic local-time formatting for a fixed zone offset; `None` outside
+/// years 1601..=9999 so exotic timestamps keep the exact API behaviour.
+#[cfg(windows)]
+fn tstr_fixed(secs: i64, off: i64) -> Option<String> {
+    let local = secs.checked_add(off)?;
+    let days = local.div_euclid(86400);
+    let (y, mo, d) = civil_from_days(days);
+    if !(1601..=9999).contains(&y) {
+        return None;
+    }
+    let rem = local.rem_euclid(86400);
+    Some(fmt_ymdhms(
+        y,
+        mo,
+        d,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    ))
+}
+
+fn push2(out: &mut String, v: u32) {
+    out.push((b'0' + (v / 10) as u8) as char);
+    out.push((b'0' + (v % 10) as u8) as char);
+}
+
+fn fmt_ymdhms(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> String {
+    if !(0..=9999).contains(&y) {
+        return format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, s);
+    }
+    let mut out = String::with_capacity(19);
+    push2(&mut out, (y / 100) as u32);
+    push2(&mut out, (y % 100) as u32);
+    out.push('-');
+    push2(&mut out, mo);
+    out.push('-');
+    push2(&mut out, d);
+    out.push(' ');
+    push2(&mut out, h);
+    out.push(':');
+    push2(&mut out, mi);
+    out.push(':');
+    push2(&mut out, s);
+    out
+}
+
 fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let y = y as i64 - if m <= 2 { 1 } else { 0 };
     let era = (if y >= 0 { y } else { y - 399 }) / 400;
@@ -353,7 +464,6 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     era * 146097 + doe - 719468
 }
 
-#[cfg(not(windows))]
 fn civil_from_days(z: i64) -> (i32, u32, u32) {
     let z = z + 719468;
     let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
@@ -373,14 +483,13 @@ pub fn tstr(secs: i64) -> String {
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
     let (y, mo, d) = civil_from_days(days);
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+    fmt_ymdhms(
         y,
         mo,
         d,
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
     )
 }
 
@@ -555,26 +664,61 @@ pub fn py_oserr(e: &std::io::Error, path: &str) -> String {
 // --------------------------------------------------------------------------- //
 // JSON output: mimic Python json.dumps(obj, ensure_ascii=False) default separators
 // --------------------------------------------------------------------------- //
+/// Append `s` as a JSON string literal exactly like `serde_json::to_string`
+/// (the escaping python json.dumps(ensure_ascii=False) also uses): `"` and `\`
+/// escaped, \b \f \n \r \t short escapes, other control bytes as \u00xx,
+/// everything else verbatim. Writes straight into `out` (no per-string alloc).
+pub fn json_str_into(s: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
+        }
+        out.push_str(&s[start..i]);
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            0x0a => out.push_str("\\n"),
+            0x0d => out.push_str("\\r"),
+            0x09 => out.push_str("\\t"),
+            _ => {
+                out.push_str("\\u00");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0xf) as usize] as char);
+            }
+        }
+        start = i + 1;
+    }
+    out.push_str(&s[start..]);
+    out.push('"');
+}
+
 pub fn py_json(v: &Value) -> String {
     let mut s = String::new();
     py_json_into(v, &mut s);
     s
 }
 
-fn py_json_into(v: &Value, out: &mut String) {
+pub fn py_json_into(v: &Value, out: &mut String) {
+    use std::fmt::Write as _;
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                out.push_str(&i.to_string());
+                let _ = write!(out, "{}", i);
             } else if let Some(u) = n.as_u64() {
-                out.push_str(&u.to_string());
+                let _ = write!(out, "{}", u);
             } else if let Some(f) = n.as_f64() {
                 out.push_str(&serde_json::to_string(&f).unwrap_or_else(|_| "null".to_string()));
             }
         }
-        Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap()),
+        Value::String(s) => json_str_into(s, out),
         Value::Array(arr) => {
             out.push('[');
             for (i, x) in arr.iter().enumerate() {
@@ -591,7 +735,7 @@ fn py_json_into(v: &Value, out: &mut String) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                out.push_str(&serde_json::to_string(k).unwrap());
+                json_str_into(k, out);
                 out.push_str(": ");
                 py_json_into(x, out);
             }
@@ -612,22 +756,6 @@ pub fn fmt_of(a: &Args) -> &'static str {
     }
 }
 
-fn tsv_cell(v: Option<&Value>) -> String {
-    match v {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::Bool(b)) => {
-            if *b {
-                "True".to_string()
-            } else {
-                "False".to_string()
-            }
-        }
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => py_json(other),
-    }
-}
-
 pub fn emit_rows(
     out: &mut dyn Write,
     a: &Args,
@@ -638,29 +766,85 @@ pub fn emit_rows(
 ) {
     match fmt_of(a) {
         "json" => {
-            let mut doc = serde_json::Map::new();
-            doc.insert("items".to_string(), Value::Array(rows.to_vec()));
-            if let Some(Value::Object(m)) = summary {
-                for (k, v) in m {
-                    doc.insert(k.clone(), v.clone());
+            // Serialize {"items": rows, ...summary} straight into one buffer:
+            // no deep clone of `rows` (Map::insert order: "items" first, then
+            // the summary keys; a summary "items" key would override the rows).
+            let mut s = String::new();
+            s.push('{');
+            s.push_str("\"items\": ");
+            match summary {
+                Some(Value::Object(m)) if m.contains_key("items") => {
+                    py_json_into(m.get("items").unwrap(), &mut s);
+                }
+                _ => {
+                    s.push('[');
+                    for (i, r) in rows.iter().enumerate() {
+                        if i > 0 {
+                            s.push_str(", ");
+                        }
+                        py_json_into(r, &mut s);
+                    }
+                    s.push(']');
                 }
             }
-            let _ = writeln!(out, "{}", py_json(&Value::Object(doc)));
+            if let Some(Value::Object(m)) = summary {
+                for (k, v) in m {
+                    if k == "items" {
+                        continue;
+                    }
+                    s.push_str(", ");
+                    json_str_into(k, &mut s);
+                    s.push_str(": ");
+                    py_json_into(v, &mut s);
+                }
+            }
+            s.push('}');
+            s.push('\n');
+            let _ = out.write_all(s.as_bytes());
         }
         "jsonl" => {
+            let mut buf = String::new();
             for r in rows {
-                let _ = writeln!(out, "{}", py_json(r));
+                buf.clear();
+                py_json_into(r, &mut buf);
+                buf.push('\n');
+                let _ = out.write_all(buf.as_bytes());
             }
         }
         "tsv" => {
-            let cols: Vec<String> = match a.opt_str("fields") {
-                Some(f) if !f.is_empty() => f.split(',').map(|s| s.to_string()).collect(),
-                _ => fields.iter().map(|s| s.to_string()).collect(),
+            use std::fmt::Write as _;
+            let fstr = a.opt_str("fields");
+            let cols: Vec<&str> = match fstr.as_deref() {
+                Some(f) if !f.is_empty() => f.split(',').collect(),
+                _ => fields.to_vec(),
             };
-            let _ = writeln!(out, "{}", cols.join("\t"));
+            let mut buf = String::new();
+            for (ci, c) in cols.iter().enumerate() {
+                if ci > 0 {
+                    buf.push('\t');
+                }
+                buf.push_str(c);
+            }
+            buf.push('\n');
+            let _ = out.write_all(buf.as_bytes());
             for r in rows {
-                let cells: Vec<String> = cols.iter().map(|c| tsv_cell(r.get(c.as_str()))).collect();
-                let _ = writeln!(out, "{}", cells.join("\t"));
+                buf.clear();
+                for (ci, c) in cols.iter().enumerate() {
+                    if ci > 0 {
+                        buf.push('\t');
+                    }
+                    match r.get(*c) {
+                        None | Some(Value::Null) => {}
+                        Some(Value::Bool(b)) => buf.push_str(if *b { "True" } else { "False" }),
+                        Some(Value::Number(n)) => {
+                            let _ = write!(buf, "{}", n);
+                        }
+                        Some(Value::String(s)) => buf.push_str(s),
+                        Some(other) => py_json_into(other, &mut buf),
+                    }
+                }
+                buf.push('\n');
+                let _ = out.write_all(buf.as_bytes());
             }
         }
         _ => render(out, rows, summary),
@@ -820,4 +1004,68 @@ pub fn path_lookup(name: &str) -> String {
         }
     }
     name.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_str_into_matches_serde_json() {
+        let samples = [
+            "",
+            "plain",
+            "a\"b\\c",
+            "tab\tnewline\ncr\rbs\x08ff\x0c",
+            "ctrl\u{0}\u{1}\u{1f}del\u{7f}",
+            "中文文本 emoji 😀",
+            "slash / and < > & '",
+        ];
+        for s in samples {
+            let mut out = String::new();
+            json_str_into(s, &mut out);
+            assert_eq!(out, serde_json::to_string(s).unwrap(), "sample {:?}", s);
+        }
+        // Nested document round-trips through serde_json unchanged.
+        let v: Value = serde_json::from_str(
+            r#"{"a": [1, -2, 3.5, true, false, null, "x\ty"], "b": {"k": "v\u0001"}}"#,
+        )
+        .unwrap();
+        let s = py_json(&v);
+        let back: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v, back);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn tstr_fast_path_matches_win32_api() {
+        // Fixed-offset zones (no DST rule) take the arithmetic path; verify it
+        // against the Win32 API over 1900..2100.
+        let Some(off) = tz_fixed_offset() else {
+            return;
+        };
+        let mut secs = -2_208_988_800i64;
+        let end = 4_102_444_800i64;
+        while secs < end {
+            assert_eq!(
+                tstr_fixed(secs, off).unwrap(),
+                tstr_api(secs),
+                "secs={}",
+                secs
+            );
+            secs += 3_991_337;
+        }
+        for s in [
+            0i64,
+            -1,
+            86_399,
+            86_400,
+            951_782_400,
+            951_868_799,
+            1_700_000_000,
+        ] {
+            assert_eq!(tstr_fixed(s, off).unwrap(), tstr_api(s), "secs={}", s);
+        }
+        assert_eq!(tstr(1_700_000_000), tstr_api(1_700_000_000));
+    }
 }

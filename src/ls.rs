@@ -99,7 +99,21 @@ pub fn cmd_ls(a: &Args, cx: &mut Ctx) -> CmdResult {
     match sort.as_str() {
         "size" => rows.sort_by_key(|r| r.size.unwrap_or(0)),
         "time" => rows.sort_by_key(|r| r.mtime),
-        _ => rows.sort_by_cached_key(|r| r.name.to_lowercase()),
+        _ => {
+            if rows.iter().all(|r| r.name.is_ascii()) {
+                // Same order as comparing to_lowercase() keys, without a
+                // lowercase copy per row (all-ASCII is the common case).
+                rows.sort_by(|a, b| {
+                    a.name
+                        .as_bytes()
+                        .iter()
+                        .map(|c| c.to_ascii_lowercase())
+                        .cmp(b.name.as_bytes().iter().map(|c| c.to_ascii_lowercase()))
+                });
+            } else {
+                rows.sort_by_cached_key(|r| r.name.to_lowercase());
+            }
+        }
     }
     if reverse {
         rows.reverse();
