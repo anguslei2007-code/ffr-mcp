@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::du::{rollup, Pair};
-use crate::fsops::{abspath_str, basename_str, classify_entry, dirname_str, Glob};
+use crate::fsops::{abspath_str, basename_str, dirname_str, join_name, list_dir_entries, Glob};
 use crate::util::{
     emit_rows, file_row, fmt_of, human, jnum_f, jnum_i, jnum_u, now_f, now_tstr, obj, parse_since,
     py_fstr, py_json, render_file_rows, round2, tstr, vs_owned, Args, CmdResult, Ctx, VERSION_PY,
@@ -195,48 +195,32 @@ fn index_walk_big_dir(
     total: &mut u64,
     errors: &mut i64,
 ) -> Result<(), String> {
-    let rd = match fs::read_dir(d) {
-        Ok(r) => r,
-        Err(_) => {
+    let entries = match list_dir_entries(d) {
+        Some(e) => e,
+        None => {
             *errors += 1;
             return Ok(());
         }
     };
     let mut chunk: Vec<(String, i64, i64, i64)> = Vec::with_capacity(4096);
-    for (ent_idx, ent) in rd.enumerate() {
+    for (ent_idx, ent) in entries.iter().enumerate() {
         if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
             return Err("ff index: cancelled".to_string());
         }
-        let e = match ent {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let k = match classify_entry(&e) {
-            Some(k) => k,
-            None => continue,
-        };
-        let name = e.file_name().to_string_lossy().into_owned();
-        let path = e.path().to_string_lossy().into_owned();
-        if k == 'd' {
-            if excl_g.iter().any(|g| g.is_match(&name)) {
-                continue;
-            }
-            let mt = match e.metadata() {
-                Ok(m) => crate::fsops::mtime_secs(&m),
-                Err(_) => 0,
-            };
-            chunk.push((path.clone(), 1, 0, mt));
-            stack.push(path);
-        } else {
-            let md = match e.metadata() {
-                Ok(m) => m,
-                Err(_) => {
-                    *errors += 1;
+        match ent.kind {
+            'd' if !ent.reparse_dir => {
+                if excl_g.iter().any(|g| g.is_match(&ent.name)) {
                     continue;
                 }
-            };
-            let sz = md.len();
-            chunk.push((path, 0, sz as i64, crate::fsops::mtime_secs(&md)));
+                let path = join_name(d, &ent.name);
+                chunk.push((path.clone(), 1, 0, ent.mtime_ns / 1_000_000_000));
+                stack.push(path);
+            }
+            'f' => {
+                let path = join_name(d, &ent.name);
+                chunk.push((path, 0, ent.size as i64, ent.mtime_ns / 1_000_000_000));
+            }
+            _ => continue,
         }
         if chunk.len() >= 4096 {
             index_emit_rows(
@@ -310,14 +294,14 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
     // to insert and the subdirectories to descend into.  The SQLite writes stay
     // on this thread; only the filesystem walk is parallel.
     let scan = |d: &String| -> Option<IdxDir> {
-        let rd = fs::read_dir(d).ok()?;
+        let entries = list_dir_entries(d)?;
         let mut out = IdxDir {
             rows: Vec::new(),
             subs: Vec::new(),
             errs: 0,
             too_big: false,
         };
-        for (ent_idx, ent) in rd.enumerate() {
+        for (ent_idx, ent) in entries.iter().enumerate() {
             if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
                 break;
             }
@@ -328,37 +312,22 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
                 out.errs = 0;
                 break;
             }
-            let e = match ent {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let k = match classify_entry(&e) {
-                Some(k) => k,
-                None => continue,
-            };
-            let name = e.file_name().to_string_lossy().into_owned();
-            let path = e.path().to_string_lossy().into_owned();
-            if k == 'd' {
-                if excl_g.iter().any(|g| g.is_match(&name)) {
-                    continue;
-                }
-                let mt = match e.metadata() {
-                    Ok(m) => crate::fsops::mtime_secs(&m),
-                    Err(_) => 0,
-                };
-                out.rows.push((path.clone(), 1, 0, mt));
-                out.subs.push(path);
-            } else {
-                let md = match e.metadata() {
-                    Ok(m) => m,
-                    Err(_) => {
-                        out.errs += 1;
+            match ent.kind {
+                'd' if !ent.reparse_dir => {
+                    if excl_g.iter().any(|g| g.is_match(&ent.name)) {
                         continue;
                     }
-                };
-                let sz = md.len();
-                out.rows
-                    .push((path, 0, sz as i64, crate::fsops::mtime_secs(&md)));
+                    let path = join_name(d, &ent.name);
+                    out.rows
+                        .push((path.clone(), 1, 0, ent.mtime_ns / 1_000_000_000));
+                    out.subs.push(path);
+                }
+                'f' => {
+                    let path = join_name(d, &ent.name);
+                    out.rows
+                        .push((path, 0, ent.size as i64, ent.mtime_ns / 1_000_000_000));
+                }
+                _ => continue,
             }
         }
         Some(out)

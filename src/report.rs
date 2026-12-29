@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use crate::du::{pair_from_json, pair_json, rollup, Pair};
 use crate::fsops::{
-    abspath_str, classify_entry, depth_rel, drop_state, load_state, mtime_ns, relpath_str,
-    resolve_state, save_state, DirQueue,
+    abspath_str, depth_rel, drop_state, join_name, list_dir_entries, load_state, mtime_ns,
+    relpath_str, resolve_state, save_state, DirQueue,
 };
 use crate::util::{
     fmt_of, human, jnum_f, jnum_i, jnum_u, now_f, obj, py_fstr, py_json, round2, tstr, vs_owned,
@@ -193,7 +193,7 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
     // Per-directory scan → None when read_dir fails (one error), else the
     // directory's own counters plus its top-n candidates.
     let scan = |d: &String| -> Option<RepDir> {
-        let rd = fs::read_dir(d).ok()?;
+        let entries = list_dir_entries(d)?;
         let mut r = RepDir {
             subdirs: Vec::new(),
             errs: 0,
@@ -207,26 +207,19 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
         };
         let mut hf_heap: BinaryHeap<Reverse<HfItem>> = BinaryHeap::new();
         let mut hr_heap: BinaryHeap<Reverse<HrItem>> = BinaryHeap::new();
-        for (ent_idx, ent) in rd.enumerate() {
+        for (ent_idx, ent) in entries.iter().enumerate() {
             if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
                 break;
             }
-            let e = match ent {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            match classify_entry(&e) {
-                Some('d') => r.subdirs.push(e.path().to_string_lossy().into_owned()),
-                Some(_) => {
-                    let md = match e.metadata() {
-                        Ok(m) => m,
-                        Err(_) => {
-                            r.errs += 1;
-                            continue;
-                        }
-                    };
-                    let sz = md.len();
-                    let mt = mtime_ns(&md);
+            match ent.kind {
+                'd' => {
+                    if !ent.reparse_dir {
+                        r.subdirs.push(join_name(d, &ent.name));
+                    }
+                }
+                'f' => {
+                    let sz = ent.size;
+                    let mt = ent.mtime_ns;
                     r.lb += sz;
                     r.lf += 1;
                     // Full Ord comparison keeps the top-n sets independent of
@@ -244,7 +237,7 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
                             Ordering::Greater => true,
                             Ordering::Less => false,
                             Ordering::Equal => {
-                                path = Some(e.path().to_string_lossy().into_owned());
+                                path = Some(join_name(d, &ent.name));
                                 path.as_deref().unwrap() > t.path.as_str()
                             }
                         }
@@ -260,14 +253,14 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
                             Ordering::Less => false,
                             Ordering::Equal => {
                                 if path.is_none() {
-                                    path = Some(e.path().to_string_lossy().into_owned());
+                                    path = Some(join_name(d, &ent.name));
                                 }
                                 path.as_deref().unwrap() > t.path.as_str()
                             }
                         }
                     };
                     let p = if hf_beats || hr_beats {
-                        path.unwrap_or_else(|| e.path().to_string_lossy().into_owned())
+                        path.unwrap_or_else(|| join_name(d, &ent.name))
                     } else {
                         String::new()
                     };
@@ -294,7 +287,7 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
                     r.age[b].0 += sz;
                     r.age[b].1 += 1;
                 }
-                None => {}
+                _ => {}
             }
         }
         r.hf = hf_heap.into_iter().map(|Reverse(it)| it).collect();

@@ -1,11 +1,10 @@
 // find.rs — cmd_find: find files/dirs by name glob / size / age (BFS, stat-free when possible)
-use std::fs;
 use std::time::Instant;
 
 use serde_json::Value;
 
 use crate::fsops::{
-    abspath_str, classify_entry, drop_state, load_state, mtime_ns, resolve_state, save_state,
+    abspath_str, drop_state, join_name, list_dir_entries, load_state, resolve_state, save_state,
     DirQueue, Glob,
 };
 use crate::index::db_find;
@@ -140,31 +139,29 @@ pub fn cmd_find(a: &Args, cx: &mut Ctx) -> CmdResult {
     // matched rows plus the subdirectories to enqueue.  `cap` bounds the
     // rows collected in this directory (0 = unlimited).
     let scan = |d: &String, cap: i64| -> Option<FindDir> {
-        let rd = fs::read_dir(d).ok()?;
+        let entries = list_dir_entries(d)?;
         let mut fd = FindDir {
             subdirs: Vec::new(),
             rows: Vec::new(),
             errs: 0,
             scanned: 0,
         };
-        for (ent_idx, ent) in rd.enumerate() {
+        for (ent_idx, ent) in entries.iter().enumerate() {
             if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
                 break;
             }
             if cap != 0 && fd.rows.len() as i64 >= cap {
                 break;
             }
-            let e = match ent {
-                Ok(e) => e,
-                Err(_) => continue,
+            let k = match ent.kind {
+                'd' if !ent.reparse_dir => {
+                    fd.subdirs.push(join_name(d, &ent.name));
+                    'd'
+                }
+                'd' => continue,
+                'f' => 'f',
+                _ => continue,
             };
-            let k = match classify_entry(&e) {
-                Some(k) => k,
-                None => continue,
-            };
-            if k == 'd' {
-                fd.subdirs.push(e.path().to_string_lossy().into_owned());
-            }
             fd.scanned += 1;
             if let Some(ft) = &ftype {
                 if *ft != k.to_string() {
@@ -172,42 +169,32 @@ pub fn cmd_find(a: &Args, cx: &mut Ctx) -> CmdResult {
                 }
             }
             if let Some(g) = &matcher {
-                if !g.is_match(&e.file_name().to_string_lossy()) {
+                if !g.is_match(&ent.name) {
                     continue;
                 }
             }
-            let md = if need_stat {
-                match e.metadata() {
-                    Ok(m) => Some(m),
-                    Err(_) => continue,
-                }
-            } else {
-                None
-            };
             if k == 'f' {
-                if let Some(m) = &md {
-                    if min_size != 0.0 && m.len() < minb {
+                if min_size != 0.0 && ent.size < minb {
+                    continue;
+                }
+                if let Some(mb) = maxb {
+                    if ent.size > mb {
                         continue;
-                    }
-                    if let Some(mb) = maxb {
-                        if m.len() > mb {
-                            continue;
-                        }
                     }
                 }
             }
-            if let (Some(cn), Some(m)) = (cutoff_ns, &md) {
-                if mtime_ns(m) < cn {
+            if let Some(cn) = cutoff_ns {
+                if ent.mtime_ns < cn {
                     continue;
                 }
             }
             let mut pairs: Vec<(&str, Value)> = vec![
-                ("path", vs_owned(e.path().to_string_lossy().into_owned())),
+                ("path", vs_owned(join_name(d, &ent.name))),
                 ("kind", vs_owned(k.to_string())),
             ];
-            if let Some(m) = &md {
-                let sz = if k == 'f' { m.len() } else { 0 };
-                let secs = mtime_ns(m) / 1_000_000_000;
+            if need_stat {
+                let sz = if k == 'f' { ent.size } else { 0 };
+                let secs = ent.mtime_ns / 1_000_000_000;
                 pairs.push(("size", jnum_u(sz)));
                 pairs.push(("mtime", jnum_i(secs)));
                 pairs.push(("time", vs_owned(tstr(secs))));

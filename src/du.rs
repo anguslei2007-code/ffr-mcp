@@ -1,13 +1,12 @@
 // du.rs — cmd_du (BFS with budget/state checkpointing, rollup, --db variant in index.rs)
-use std::fs;
 use std::time::Instant;
 
 use indexmap::IndexMap;
 use serde_json::Value;
 
 use crate::fsops::{
-    classify_entry, depth_rel, dirname_str, drop_state, load_state, resolve_state, save_state,
-    DirQueue,
+    depth_rel, dirname_str, drop_state, join_name, list_dir_entries, load_state, resolve_state,
+    save_state, DirQueue,
 };
 use crate::index::db_du;
 use crate::util::{emit_rows, human, now_f, obj, round2, vs_owned, Args, CmdResult, Ctx};
@@ -103,31 +102,26 @@ pub fn cmd_du(a: &Args, cx: &mut Ctx) -> CmdResult {
     // Per-directory scan: returns None when read_dir fails (counted as one
     // error), else (subdirs, bytes, files, per-entry errors).
     let scan = |d: &String| -> Option<(Vec<String>, u64, u64, i64)> {
-        let rd = fs::read_dir(d).ok()?;
+        let entries = list_dir_entries(d)?;
         let mut subdirs: Vec<String> = Vec::new();
         let mut lb: u64 = 0;
         let mut lf: u64 = 0;
-        let mut errs: i64 = 0;
-        for (ent_idx, ent) in rd.enumerate() {
+        let errs: i64 = 0;
+        for (ent_idx, ent) in entries.iter().enumerate() {
             if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
                 break;
             }
-            let e = match ent {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            match classify_entry(&e) {
-                Some('d') => subdirs.push(e.path().to_string_lossy().into_owned()),
-                Some(_) => match e.metadata() {
-                    Ok(md) => {
-                        lb += md.len();
-                        lf += 1;
+            match ent.kind {
+                'd' => {
+                    if !ent.reparse_dir {
+                        subdirs.push(join_name(d, &ent.name));
                     }
-                    Err(_) => {
-                        errs += 1;
-                    }
-                },
-                None => {}
+                }
+                'f' => {
+                    lb += ent.size;
+                    lf += 1;
+                }
+                _ => {}
             }
         }
         Some((subdirs, lb, lf, errs))

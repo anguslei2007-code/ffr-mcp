@@ -692,3 +692,319 @@ impl<T: Send, R: Send> Drop for Pool<'_, T, R> {
         self.shared.work_cv.notify_all();
     }
 }
+
+// --------------------------------------------------------------------------- //
+// directory listing with entry metadata (native on Windows)
+// --------------------------------------------------------------------------- //
+
+/// One directory entry as returned by `list_dir_entries`.
+pub struct DirEnt {
+    /// Lossy file name (`DirEntry::file_name().to_string_lossy()`).
+    pub name: String,
+    /// 'd' directory, 'f' file / other non-directory, 'l' symbolic link.
+    pub kind: char,
+    /// Directory that is a reparse point (junction / mount point): tree walks
+    /// skip it (`classify_entry` returns None), `ls` shows it as a directory.
+    pub reparse_dir: bool,
+    /// File size in bytes (0 for directories).
+    pub size: u64,
+    /// Last-write time, nanoseconds since the Unix epoch.
+    pub mtime_ns: i64,
+}
+
+/// Join a directory path string and an entry name (the plain string form of
+/// `Path::join` used by the walkers).
+pub fn join_name(dir: &str, name: &str) -> String {
+    let mut out = String::with_capacity(dir.len() + 1 + name.len());
+    out.push_str(dir);
+    if !(dir.ends_with('\\') || dir.ends_with('/')) {
+        out.push(std::path::MAIN_SEPARATOR);
+    }
+    out.push_str(name);
+    out
+}
+
+/// List one directory with per-entry metadata already attached (size, mtime,
+/// kind, reparse info). `None` when the directory cannot be opened (counted as
+/// one error by callers), matching `fs::read_dir(d).ok()?`.
+///
+/// Entries come in directory index order — the same order `fs::read_dir` /
+/// `FindNextFileW` produce — without per-entry `PathBuf`s or `file_type()` /
+/// `metadata()` calls.
+pub fn list_dir_entries(d: &str) -> Option<Vec<DirEnt>> {
+    winlist::list_dir(d)
+}
+
+#[cfg(windows)]
+mod winlist {
+    use super::DirEnt;
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: *mut c_void,
+        object_name: *mut UnicodeString,
+        attributes: u32,
+        security_descriptor: *mut c_void,
+        security_qos: *mut c_void,
+    }
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: usize,
+        information: usize,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtCreateFile(
+            handle: *mut *mut c_void,
+            access: u32,
+            oa: *mut ObjectAttributes,
+            iosb: *mut IoStatusBlock,
+            alloc: *mut i64,
+            attrs: u32,
+            share: u32,
+            disposition: u32,
+            options: u32,
+            ea: *mut c_void,
+            ealen: u32,
+        ) -> i32;
+        fn NtQueryDirectoryFile(
+            handle: *mut c_void,
+            event: *mut c_void,
+            apc: *mut c_void,
+            apcctx: *mut c_void,
+            iosb: *mut IoStatusBlock,
+            buf: *mut c_void,
+            len: u32,
+            info_class: u32,
+            single: u8,
+            name: *mut UnicodeString,
+        ) -> i32;
+        fn NtClose(h: *mut c_void) -> i32;
+    }
+
+    // FILE_FULL_DIR_INFORMATION layout: NextEntryOffset(0) FileIndex(4),
+    // 5 x i64 (8..48: Cr/Ac/Wr/Chg/Eof), AllocationSize(48),
+    // FileAttributes(56), FileNameLength(60), EaSize(64), FileName[..] at 68.
+    // For reparse points the EaSize field carries the reparse tag (verified on
+    // this host: junction -> 0xA0000003, symlink -> 0xA000000C).
+    const FULL_DIR_NAME_OFF: usize = 68;
+    const ATTR_DIRECTORY: u32 = 0x10;
+    const ATTR_REPARSE: u32 = 0x400;
+    // std's FileType::is_symlink() is true for both symlink and mount point
+    // (junction) reparse tags; other reparse dirs are skipped by classify_entry
+    // through the reparse-directory check.
+    const TAG_SYMLINK: u32 = 0xA000_000C;
+    const TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+    const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
+    const BUF_LEN: usize = 64 * 1024;
+    const EPOCH_DIFF_100NS: i64 = 116_444_736_000_000_000;
+
+    thread_local! {
+        /// Per-thread query buffer (pool workers keep it for the whole command).
+        static LIST_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// NT object-manager path for a Win32 path string.
+    fn nt_path(d: &str) -> Vec<u16> {
+        let mut out: Vec<u16> = Vec::with_capacity(d.len() + 8);
+        if let Some(rest) = d.strip_prefix(r"\\?\").or_else(|| d.strip_prefix(r"\\.\")) {
+            out.extend(r"\??\".encode_utf16());
+            out.extend(rest.encode_utf16());
+        } else if let Some(rest) = d.strip_prefix(r"\\") {
+            out.extend(r"\??\UNC\".encode_utf16());
+            out.extend(rest.encode_utf16());
+        } else {
+            out.extend(r"\??\".encode_utf16());
+            out.extend(d.encode_utf16());
+        }
+        out
+    }
+
+    fn filetime_ns(ft: i64) -> i64 {
+        ft.wrapping_sub(EPOCH_DIFF_100NS).wrapping_mul(100)
+    }
+
+    pub(super) fn list_dir(d: &str) -> Option<Vec<DirEnt>> {
+        let wbuf = nt_path(d);
+        if wbuf.len() > (u16::MAX / 2) as usize {
+            return None;
+        }
+        let mut us = UnicodeString {
+            length: (wbuf.len() * 2) as u16,
+            maximum_length: (wbuf.len() * 2) as u16,
+            buffer: wbuf.as_ptr() as *mut u16,
+        };
+        let mut oa = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: std::ptr::null_mut(),
+            object_name: &mut us,
+            attributes: 0x40, // OBJ_CASE_INSENSITIVE
+            security_descriptor: std::ptr::null_mut(),
+            security_qos: std::ptr::null_mut(),
+        };
+        let mut iosb = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        let mut entries: Vec<DirEnt> = Vec::new();
+        let mut opened = false;
+        let mut failed = false;
+        LIST_BUF.with(|cell| {
+            let mut guard = cell.try_borrow_mut().ok();
+            let mut fallback: Vec<u8> = Vec::new();
+            let buf: &mut Vec<u8> = match guard.as_deref_mut() {
+                Some(b) => b,
+                None => &mut fallback,
+            };
+            if buf.len() < BUF_LEN {
+                buf.resize(BUF_LEN, 0);
+            }
+            let blen = buf.len() as u32;
+            unsafe {
+                // FILE_LIST_DIRECTORY | SYNCHRONIZE; share read/write/delete;
+                // FILE_OPEN; FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT |
+                // FILE_OPEN_FOR_BACKUP_INTENT
+                let st = NtCreateFile(
+                    &mut handle,
+                    0x0010_0001,
+                    &mut oa,
+                    &mut iosb,
+                    std::ptr::null_mut(),
+                    0x80,
+                    7,
+                    1,
+                    0x4021,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                if st < 0 {
+                    return;
+                }
+                opened = true;
+                loop {
+                    if crate::mcp::cancel_requested() {
+                        break;
+                    }
+                    let rc = NtQueryDirectoryFile(
+                        handle,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut iosb,
+                        buf.as_mut_ptr() as *mut c_void,
+                        blen,
+                        2, // FileFullDirectoryInformation
+                        0,
+                        std::ptr::null_mut(),
+                    );
+                    if rc == STATUS_NO_MORE_FILES {
+                        break;
+                    }
+                    if rc < 0 && rc != STATUS_BUFFER_OVERFLOW {
+                        if entries.is_empty() {
+                            failed = true;
+                        }
+                        break;
+                    }
+                    let end = iosb.information.min(buf.len());
+                    let base = buf.as_ptr();
+                    let mut off = 0usize;
+                    while off + FULL_DIR_NAME_OFF <= end {
+                        let p = base.add(off);
+                        let next = (p as *const u32).read_unaligned();
+                        let lwt = (p.add(24) as *const i64).read_unaligned();
+                        let eof = (p.add(40) as *const i64).read_unaligned();
+                        let attrs = (p.add(56) as *const u32).read_unaligned();
+                        let name_len = (p.add(60) as *const u32).read_unaligned() as usize;
+                        let ea = (p.add(64) as *const u32).read_unaligned();
+                        if name_len > 0
+                            && name_len.is_multiple_of(2)
+                            && off + FULL_DIR_NAME_OFF + name_len <= end
+                        {
+                            let units = std::slice::from_raw_parts(
+                                p.add(FULL_DIR_NAME_OFF) as *const u16,
+                                name_len / 2,
+                            );
+                            if units != [b'.' as u16] && units != [b'.' as u16, b'.' as u16] {
+                                let reparse = attrs & ATTR_REPARSE != 0;
+                                let is_dir = attrs & ATTR_DIRECTORY != 0;
+                                let kind =
+                                    if reparse && (ea == TAG_SYMLINK || ea == TAG_MOUNT_POINT) {
+                                        'l'
+                                    } else if is_dir {
+                                        'd'
+                                    } else {
+                                        'f'
+                                    };
+                                entries.push(DirEnt {
+                                    name: String::from_utf16_lossy(units),
+                                    kind,
+                                    reparse_dir: reparse && is_dir && kind != 'l',
+                                    size: if is_dir { 0 } else { eof as u64 },
+                                    mtime_ns: filetime_ns(lwt),
+                                });
+                            }
+                        }
+                        if next == 0 {
+                            break;
+                        }
+                        off += next as usize;
+                    }
+                }
+                NtClose(handle);
+            }
+        });
+        if !opened || failed {
+            None
+        } else {
+            Some(entries)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod winlist {
+    use super::DirEnt;
+    use crate::fsops::mtime_ns;
+    use std::fs;
+
+    pub(super) fn list_dir(d: &str) -> Option<Vec<DirEnt>> {
+        let rd = fs::read_dir(d).ok()?;
+        let mut out: Vec<DirEnt> = Vec::new();
+        for ent in rd {
+            let Ok(e) = ent else { continue };
+            let Ok(ft) = e.file_type() else { continue };
+            let md = match e.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let kind = if ft.is_symlink() {
+                'l'
+            } else if ft.is_dir() {
+                'd'
+            } else {
+                'f'
+            };
+            out.push(DirEnt {
+                name: e.file_name().to_string_lossy().into_owned(),
+                kind,
+                reparse_dir: false,
+                size: if kind == 'd' { 0 } else { md.len() },
+                mtime_ns: mtime_ns(&md),
+            });
+        }
+        Some(out)
+    }
+}

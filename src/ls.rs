@@ -31,26 +31,24 @@ pub fn cmd_ls(a: &Args, cx: &mut Ctx) -> CmdResult {
     let limit = a.int_or("limit", 0).max(0) as usize;
     let text = crate::util::fmt_of(a) == "text";
 
-    let rd = match fs::read_dir(&path) {
-        Ok(r) => r,
-        Err(e) => return Err(format!("ff ls: {}", py_oserr(&e, &path))),
+    let entries = match crate::fsops::list_dir_entries(&path) {
+        Some(e) => e,
+        None => {
+            // Keep the exact OS error text: re-open with std to format it.
+            return Err(match fs::read_dir(&path) {
+                Err(e) => format!("ff ls: {}", py_oserr(&e, &path)),
+                Ok(_) => "ff ls: cannot read directory".to_string(),
+            });
+        }
     };
-    let mut rows: Vec<LsRow> = Vec::new();
-    for (idx, ent) in rd.enumerate() {
+    let mut rows: Vec<LsRow> = Vec::with_capacity(entries.len());
+    for (idx, ent) in entries.into_iter().enumerate() {
         if idx % 4096 == 0 && crate::mcp::cancel_requested() {
             return Ok(1);
         }
-        let e = match ent {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let name = e.file_name().to_string_lossy().into_owned();
-        let ft = e.file_type().ok();
-        let is_link = ft.as_ref().map(|t| t.is_symlink()).unwrap_or(false);
-        let is_dir = ft
-            .as_ref()
-            .map(|t| t.is_dir() && !t.is_symlink())
-            .unwrap_or(false);
+        let name = ent.name;
+        let is_link = ent.kind == 'l';
+        let is_dir = ent.kind == 'd';
         let kind = if is_link {
             'l'
         } else if is_dir {
@@ -60,7 +58,7 @@ pub fn cmd_ls(a: &Args, cx: &mut Ctx) -> CmdResult {
         };
         let need_path = !text || (long && is_link);
         let path_s = if need_path {
-            e.path().to_string_lossy().into_owned()
+            crate::fsops::join_name(&path, &name)
         } else {
             String::new()
         };
@@ -68,22 +66,24 @@ pub fn cmd_ls(a: &Args, cx: &mut Ctx) -> CmdResult {
         let mut mtime: i64 = 0;
         let mut time = String::from("-");
         if long {
-            let md = if is_link {
-                fs::metadata(&path_s)
+            if is_link {
+                // Links keep the std path: fs::metadata follows the link.
+                match fs::metadata(&path_s) {
+                    Ok(md) => {
+                        size = Some(md.len());
+                        mtime = mtime_secs(&md);
+                        time = tstr(mtime);
+                    }
+                    Err(_) => {
+                        size = None;
+                        mtime = 0;
+                        time = String::from("-");
+                    }
+                }
             } else {
-                e.metadata()
-            };
-            match md {
-                Ok(md) => {
-                    size = Some(if is_dir { 0 } else { md.len() });
-                    mtime = mtime_secs(&md);
-                    time = tstr(mtime);
-                }
-                Err(_) => {
-                    size = None;
-                    mtime = 0;
-                    time = String::from("-");
-                }
+                size = Some(if is_dir { 0 } else { ent.size });
+                mtime = ent.mtime_ns / 1_000_000_000;
+                time = tstr(mtime);
             }
         }
         rows.push(LsRow {

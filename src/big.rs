@@ -1,13 +1,12 @@
 // big.rs — cmd_big: largest files under a tree (BFS, optional hours filter, budget/state)
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
-use std::fs;
 use std::time::Instant;
 
 use serde_json::Value;
 
 use crate::fsops::{
-    abspath_str, classify_entry, drop_state, load_state, mtime_ns, resolve_state, save_state,
+    abspath_str, drop_state, join_name, list_dir_entries, load_state, resolve_state, save_state,
     DirQueue,
 };
 use crate::index::db_big;
@@ -114,37 +113,30 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
     // Per-directory scan → None when read_dir fails, else
     // (subdirs, entry_errors, scanned_files, top items of this dir).
     let scan = |d: &String| -> Option<(Vec<String>, i64, u64, Vec<BigItem>)> {
-        let rd = fs::read_dir(d).ok()?;
+        let entries = list_dir_entries(d)?;
         let mut subdirs: Vec<String> = Vec::new();
-        let mut errs: i64 = 0;
+        let errs: i64 = 0;
         let mut sc: u64 = 0;
         let mut top_here: BinaryHeap<Reverse<BigItem>> = BinaryHeap::new();
-        for (ent_idx, ent) in rd.enumerate() {
+        for (ent_idx, ent) in entries.iter().enumerate() {
             if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
                 break;
             }
-            let e = match ent {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            match classify_entry(&e) {
-                Some('d') => subdirs.push(e.path().to_string_lossy().into_owned()),
-                Some(_) => {
-                    let md = match e.metadata() {
-                        Ok(m) => m,
-                        Err(_) => {
-                            errs += 1;
-                            continue;
-                        }
-                    };
+            match ent.kind {
+                'd' => {
+                    if !ent.reparse_dir {
+                        subdirs.push(join_name(d, &ent.name));
+                    }
+                }
+                'f' => {
                     sc += 1;
-                    let mt = mtime_ns(&md);
+                    let mt = ent.mtime_ns;
                     if let Some(c) = cut_ns {
                         if mt < c {
                             continue;
                         }
                     }
-                    let sz = md.len();
+                    let sz = ent.size;
                     // Full Ord comparison (size, mtime, path) keeps the top-n
                     // set independent of traversal order when sizes tie. The
                     // path string is built only when the file can enter the heap
@@ -160,20 +152,20 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
                             Ordering::Greater => true,
                             Ordering::Less => false,
                             Ordering::Equal => {
-                                path = Some(e.path().to_string_lossy().into_owned());
+                                path = Some(join_name(d, &ent.name));
                                 path.as_deref().unwrap() > ti.path.as_str()
                             }
                         }
                     };
                     if beats {
-                        let p = path.unwrap_or_else(|| e.path().to_string_lossy().into_owned());
+                        let p = path.unwrap_or_else(|| join_name(d, &ent.name));
                         if top_here.len() >= topn {
                             top_here.pop();
                         }
                         top_here.push(Reverse(BigItem { sz, mt, path: p }));
                     }
                 }
-                None => {}
+                _ => {}
             }
         }
         Some((
