@@ -973,60 +973,51 @@ fn grep_batch(
     batch.clear();
 }
 
-/// Parallel directory grep with pipelined enumeration: worker threads list
-/// directories ahead of the depth-first walk (read_dir on the main thread was
-/// the serial bottleneck of `grep <dir>`), while the main thread consumes the
-/// listings in exactly the order `walk_files_visit` produces (files of a
-/// directory in readdir order, subdirectories pushed in readdir order and
-/// popped LIFO) and feeds the existing grep pool in batches.
-/// Returns false when the walk was cancelled / stopped.
-#[allow(clippy::too_many_arguments)]
-fn grep_dir_parallel(
-    abs_root: &Path,
-    g: &GrepCtx<'_>,
-    threads: usize,
-    batch: &mut Vec<PathBuf>,
-    scratch: &mut [u8],
-    st: &mut GrepState<'_>,
-    pool: &mut LazyPool<'_>,
-    budget: &Arc<AtomicUsize>,
-) -> bool {
-    use std::collections::{HashMap, HashSet};
-    use std::sync::mpsc;
+/// One directory listing: files and subdirectories in readdir order.
+struct Listing {
+    files: Vec<PathBuf>,
+    subs: Vec<PathBuf>,
+}
 
-    struct Listing {
-        files: Vec<PathBuf>,
-        subs: Vec<PathBuf>,
-    }
-    fn list_dir(d: &Path) -> Listing {
-        let mut files = Vec::new();
-        let mut subs = Vec::new();
-        if let Ok(rd) = fs::read_dir(d) {
-            for ent in rd {
-                let Ok(e) = ent else { continue };
-                match crate::fsops::classify_entry(&e) {
-                    Some('d') => subs.push(e.path()),
-                    Some(_) => files.push(e.path()),
-                    None => {}
-                }
+fn list_dir(d: &Path) -> Listing {
+    let mut files = Vec::new();
+    let mut subs = Vec::new();
+    if let Ok(rd) = fs::read_dir(d) {
+        for ent in rd {
+            let Ok(e) = ent else { continue };
+            match crate::fsops::classify_entry(&e) {
+                Some('d') => subs.push(e.path()),
+                Some(_) => files.push(e.path()),
+                None => {}
             }
         }
-        Listing { files, subs }
     }
+    Listing { files, subs }
+}
 
-    let enum_threads = threads.clamp(1, 8);
-    // Listings requested ahead of the walk; bounds both memory and wasted
-    // enumeration when grep stops early on error.
-    const PREFETCH: usize = 64;
-    let (tx_req, rx_req) = mpsc::channel::<PathBuf>();
-    let (tx_res, rx_res) = mpsc::channel::<(PathBuf, Listing)>();
-    let rx_req = std::sync::Mutex::new(rx_req);
-    let cancel = crate::mcp::current_cancel();
+/// Persistent enumeration workers for `grep <dir>`: one set of threads is
+/// shared by every root of the command (spawning them per root cost ~3.5 ms
+/// each — with 60 root directories that was 200 ms). Requests go through an
+/// mpsc channel; dropping the workers closes the request channel and lets
+/// them exit.
+struct EnumWorkers {
+    tx_req: std::sync::mpsc::Sender<PathBuf>,
+    rx_res: std::sync::mpsc::Receiver<(PathBuf, Listing)>,
+}
 
-    std::thread::scope(|scope| {
-        for _ in 0..enum_threads {
+impl EnumWorkers {
+    fn spawn<'scope, 'env>(
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        enum_threads: usize,
+    ) -> EnumWorkers {
+        use std::sync::mpsc;
+        let (tx_req, rx_req) = mpsc::channel::<PathBuf>();
+        let (tx_res, rx_res) = mpsc::channel::<(PathBuf, Listing)>();
+        let rx_req = std::sync::Arc::new(std::sync::Mutex::new(rx_req));
+        let cancel = crate::mcp::current_cancel();
+        for _ in 0..enum_threads.max(1) {
             let tx_res = tx_res.clone();
-            let rx_req = &rx_req;
+            let rx_req = rx_req.clone();
             let cancel = cancel.clone();
             scope.spawn(move || {
                 crate::mcp::set_current_cancel(cancel);
@@ -1045,76 +1036,130 @@ fn grep_dir_parallel(
             });
         }
         drop(tx_res);
+        EnumWorkers { tx_req, rx_res }
+    }
+}
 
-        let mut stack: Vec<PathBuf> = vec![abs_root.to_path_buf()];
-        // Paths on `stack` whose listing request is already in flight / waiting.
-        let mut enqueued: HashSet<PathBuf> = HashSet::new();
-        let mut ready: HashMap<PathBuf, Listing> = HashMap::new();
-        let mut inflight: usize = 0;
-        enqueued.insert(abs_root.to_path_buf());
-        if tx_req.send(abs_root.to_path_buf()).is_ok() {
-            inflight += 1;
+/// Enumeration workers created on first use.
+struct LazyEnum<'a> {
+    w: Option<EnumWorkers>,
+    make: Box<dyn FnMut() -> EnumWorkers + 'a>,
+}
+
+impl LazyEnum<'_> {
+    fn get(&mut self) -> &mut EnumWorkers {
+        if self.w.is_none() {
+            self.w = Some((self.make)());
         }
+        self.w.as_mut().unwrap()
+    }
+}
 
-        let mut walked = true;
-        loop {
+/// Parallel directory grep with pipelined enumeration: once enough directories
+/// are pending, worker threads list directories ahead of the depth-first walk
+/// while the main thread consumes the listings in exactly the order
+/// `walk_files_visit` produces (files of a directory in readdir order,
+/// subdirectories pushed in readdir order and popped LIFO) and feeds the grep
+/// pool in batches. The root is always listed on the main thread and the
+/// workers start lazily, so flat roots and tiny trees never pay for the
+/// enumeration threads.
+/// Returns false when the walk was cancelled / stopped.
+#[allow(clippy::too_many_arguments)]
+fn grep_dir_parallel(
+    abs_root: &Path,
+    g: &GrepCtx<'_>,
+    threads: usize,
+    batch: &mut Vec<PathBuf>,
+    scratch: &mut [u8],
+    st: &mut GrepState<'_>,
+    pool: &mut LazyPool<'_>,
+    enum_pool: &mut LazyEnum<'_>,
+    budget: &Arc<AtomicUsize>,
+) -> bool {
+    use std::collections::{HashMap, HashSet};
+    // Listings requested ahead of the walk; bounds both memory and wasted
+    // enumeration when grep stops early on error.
+    const PREFETCH: usize = 64;
+    // Start the enumeration workers only once this many directories are
+    // pending: below that, listing on the main thread is cheaper than the
+    // ~3.5 ms thread spawn.
+    const ENUM_PAR_MIN: usize = 32;
+
+    let mut stack: Vec<PathBuf> = Vec::new();
+    // Paths on `stack` whose listing request is already in flight / waiting.
+    let mut enqueued: HashSet<PathBuf> = HashSet::new();
+    let mut ready: HashMap<PathBuf, Listing> = HashMap::new();
+    let mut inflight: usize = 0;
+    let mut root_listing: Option<Listing> = Some(list_dir(abs_root));
+    let mut walked = true;
+    loop {
+        if st.stop || crate::mcp::cancel_requested() {
+            st.stop = true;
+            walked = false;
+            break;
+        }
+        let listing = if let Some(l) = root_listing.take() {
+            l
+        } else {
+            let Some(d) = stack.pop() else { break };
+            let was_enqueued = enqueued.remove(&d);
+            if enum_pool.w.is_none() && stack.len() < ENUM_PAR_MIN {
+                // Workers not started yet and the pending frontier is small:
+                // list this directory on the main thread.
+                list_dir(&d)
+            } else {
+                let w = enum_pool.get();
+                if !was_enqueued && w.tx_req.send(d.clone()).is_ok() {
+                    inflight += 1;
+                }
+                match ready.remove(&d) {
+                    // `inflight` was already decremented when this response arrived.
+                    Some(l) => l,
+                    None => {
+                        let mut got: Option<Listing> = None;
+                        while got.is_none() {
+                            match w.rx_res.recv() {
+                                Ok((p, l)) => {
+                                    inflight = inflight.saturating_sub(1);
+                                    if p == d {
+                                        got = Some(l);
+                                    } else {
+                                        ready.insert(p, l);
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        got.unwrap_or(Listing {
+                            files: Vec::new(),
+                            subs: Vec::new(),
+                        })
+                    }
+                }
+            }
+        };
+        for f in listing.files {
             if st.stop || crate::mcp::cancel_requested() {
                 st.stop = true;
                 walked = false;
                 break;
             }
-            let Some(d) = stack.pop() else { break };
-            if !enqueued.remove(&d) {
-                // Not prefetched (window was full when it was pushed): request now.
-                if tx_req.send(d.clone()).is_ok() {
-                    inflight += 1;
-                }
-            }
-            let listing = match ready.remove(&d) {
-                // `inflight` was already decremented when this response arrived.
-                Some(l) => l,
-                None => {
-                    let mut got: Option<Listing> = None;
-                    while got.is_none() {
-                        match rx_res.recv() {
-                            Ok((p, l)) => {
-                                inflight = inflight.saturating_sub(1);
-                                if p == d {
-                                    got = Some(l);
-                                } else {
-                                    ready.insert(p, l);
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    got.unwrap_or(Listing {
-                        files: Vec::new(),
-                        subs: Vec::new(),
-                    })
-                }
-            };
-            for f in listing.files {
-                if st.stop || crate::mcp::cancel_requested() {
-                    st.stop = true;
+            batch.push(f);
+            if batch.len() >= GREP_BATCH {
+                grep_batch(batch, g, threads, scratch, st, pool, budget);
+                if st.stop {
                     walked = false;
                     break;
                 }
-                batch.push(f);
-                if batch.len() >= GREP_BATCH {
-                    grep_batch(batch, g, threads, scratch, st, pool, budget);
-                    if st.stop {
-                        walked = false;
-                        break;
-                    }
-                }
             }
-            if !walked {
-                break;
-            }
-            for s in listing.subs {
-                stack.push(s);
-            }
+        }
+        if !walked {
+            break;
+        }
+        for s in listing.subs {
+            stack.push(s);
+        }
+        if let Some(w) = enum_pool.w.as_ref() {
             if inflight < PREFETCH {
                 for p in stack.iter().rev() {
                     if inflight >= PREFETCH {
@@ -1122,7 +1167,7 @@ fn grep_dir_parallel(
                     }
                     if !enqueued.contains(p) {
                         enqueued.insert(p.clone());
-                        if tx_req.send(p.clone()).is_err() {
+                        if w.tx_req.send(p.clone()).is_err() {
                             break;
                         }
                         inflight += 1;
@@ -1130,9 +1175,8 @@ fn grep_dir_parallel(
                 }
             }
         }
-        drop(tx_req);
-        walked
-    })
+    }
+    walked
 }
 
 pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
@@ -1242,6 +1286,10 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
             pool: None,
             make: Box::new(move || crate::fsops::Pool::new(scope, threads, pool_f_ref)),
         };
+        let mut enum_pool = LazyEnum {
+            w: None,
+            make: Box::new(move || EnumWorkers::spawn(scope, threads)),
+        };
         'outer: for root in &paths {
             reject_device_path("grep", root)?;
             if crate::mcp::cancel_requested() {
@@ -1266,6 +1314,7 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
                     &mut scratch,
                     &mut st,
                     &mut pool,
+                    &mut enum_pool,
                     &budget,
                 );
                 if !st.stop {
