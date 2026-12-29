@@ -161,19 +161,31 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
                         }
                         let sz = md.len();
                         // Full Ord comparison (size, mtime, path) keeps the top-n
-                        // set independent of traversal order when sizes tie.
-                        let it = BigItem {
-                            sz,
-                            mt,
-                            path: e.path().to_string_lossy().into_owned(),
+                        // set independent of traversal order when sizes tie. The
+                        // path string is built only when the file can enter the heap
+                        // (or ties with the current worst item on size and mtime).
+                        let mut path: Option<String> = None;
+                        let beats = if topn == 0 {
+                            false
+                        } else if top_here.len() < topn {
+                            true
+                        } else {
+                            let Reverse(ti) = top_here.peek().unwrap();
+                            match sz.cmp(&ti.sz).then(mt.cmp(&ti.mt)) {
+                                Ordering::Greater => true,
+                                Ordering::Less => false,
+                                Ordering::Equal => {
+                                    path = Some(e.path().to_string_lossy().into_owned());
+                                    path.as_deref().unwrap() > ti.path.as_str()
+                                }
+                            }
                         };
-                        if top_here.len() < topn
-                            || top_here.peek().is_some_and(|Reverse(ti)| it > *ti)
-                        {
+                        if beats {
+                            let p = path.unwrap_or_else(|| e.path().to_string_lossy().into_owned());
                             if top_here.len() >= topn {
                                 top_here.pop();
                             }
-                            top_here.push(Reverse(it));
+                            top_here.push(Reverse(BigItem { sz, mt, path: p }));
                         }
                     }
                     None => {}

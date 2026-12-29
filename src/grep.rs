@@ -1003,6 +1003,165 @@ fn grep_batch(
     batch.clear();
 }
 
+/// Parallel directory grep with pipelined enumeration: worker threads list
+/// directories ahead of the depth-first walk (read_dir on the main thread was
+/// the serial bottleneck of `grep <dir>`), while the main thread consumes the
+/// listings in exactly the order `walk_files_visit` produces (files of a
+/// directory in readdir order, subdirectories pushed in readdir order and
+/// popped LIFO) and feeds the existing grep pool in batches.
+/// Returns false when the walk was cancelled / stopped.
+fn grep_dir_parallel(
+    abs_root: &Path,
+    g: &GrepCtx<'_>,
+    threads: usize,
+    batch: &mut Vec<PathBuf>,
+    scratch: &mut [u8],
+    st: &mut GrepState<'_>,
+) -> bool {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::mpsc;
+
+    struct Listing {
+        files: Vec<PathBuf>,
+        subs: Vec<PathBuf>,
+    }
+    fn list_dir(d: &Path) -> Listing {
+        let mut files = Vec::new();
+        let mut subs = Vec::new();
+        if let Ok(rd) = fs::read_dir(d) {
+            for ent in rd {
+                let Ok(e) = ent else { continue };
+                match crate::fsops::classify_entry(&e) {
+                    Some('d') => subs.push(e.path()),
+                    Some(_) => files.push(e.path()),
+                    None => {}
+                }
+            }
+        }
+        Listing { files, subs }
+    }
+
+    let enum_threads = threads.clamp(1, 8);
+    // Listings requested ahead of the walk; bounds both memory and wasted
+    // enumeration when grep stops early on error.
+    const PREFETCH: usize = 64;
+    let (tx_req, rx_req) = mpsc::channel::<PathBuf>();
+    let (tx_res, rx_res) = mpsc::channel::<(PathBuf, Listing)>();
+    let rx_req = std::sync::Mutex::new(rx_req);
+    let cancel = crate::mcp::current_cancel();
+
+    std::thread::scope(|scope| {
+        for _ in 0..enum_threads {
+            let tx_res = tx_res.clone();
+            let rx_req = &rx_req;
+            let cancel = cancel.clone();
+            scope.spawn(move || {
+                crate::mcp::set_current_cancel(cancel);
+                loop {
+                    let d = match rx_req.lock().unwrap().recv() {
+                        Ok(d) => d,
+                        Err(_) => break,
+                    };
+                    if crate::mcp::cancel_requested() {
+                        break;
+                    }
+                    if tx_res.send((d.clone(), list_dir(&d))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx_res);
+
+        let mut stack: Vec<PathBuf> = vec![abs_root.to_path_buf()];
+        // Paths on `stack` whose listing request is already in flight / waiting.
+        let mut enqueued: HashSet<PathBuf> = HashSet::new();
+        let mut ready: HashMap<PathBuf, Listing> = HashMap::new();
+        let mut inflight: usize = 0;
+        enqueued.insert(abs_root.to_path_buf());
+        if tx_req.send(abs_root.to_path_buf()).is_ok() {
+            inflight += 1;
+        }
+
+        let mut walked = true;
+        loop {
+            if st.stop || crate::mcp::cancel_requested() {
+                st.stop = true;
+                walked = false;
+                break;
+            }
+            let Some(d) = stack.pop() else { break };
+            if !enqueued.remove(&d) {
+                // Not prefetched (window was full when it was pushed): request now.
+                if tx_req.send(d.clone()).is_ok() {
+                    inflight += 1;
+                }
+            }
+            let listing = match ready.remove(&d) {
+                // `inflight` was already decremented when this response arrived.
+                Some(l) => l,
+                None => {
+                    let mut got: Option<Listing> = None;
+                    while got.is_none() {
+                        match rx_res.recv() {
+                            Ok((p, l)) => {
+                                inflight = inflight.saturating_sub(1);
+                                if p == d {
+                                    got = Some(l);
+                                } else {
+                                    ready.insert(p, l);
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    got.unwrap_or(Listing {
+                        files: Vec::new(),
+                        subs: Vec::new(),
+                    })
+                }
+            };
+            for f in listing.files {
+                if st.stop || crate::mcp::cancel_requested() {
+                    st.stop = true;
+                    walked = false;
+                    break;
+                }
+                batch.push(f);
+                if batch.len() >= GREP_BATCH {
+                    grep_batch(batch, g, threads, scratch, st);
+                    if st.stop {
+                        walked = false;
+                        break;
+                    }
+                }
+            }
+            if !walked {
+                break;
+            }
+            for s in listing.subs {
+                stack.push(s);
+            }
+            if inflight < PREFETCH {
+                for p in stack.iter().rev() {
+                    if inflight >= PREFETCH {
+                        break;
+                    }
+                    if !enqueued.contains(p) {
+                        enqueued.insert(p.clone());
+                        if tx_req.send(p.clone()).is_err() {
+                            break;
+                        }
+                        inflight += 1;
+                    }
+                }
+            }
+        }
+        drop(tx_req);
+        walked
+    })
+}
+
 pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
     let pattern = a.str("pattern");
     if pattern.is_empty() {
@@ -1100,17 +1259,8 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
             // Python's walk() starts from os.path.abspath(root): dir roots print absolute paths
             let abs_root = py_abspath(root);
             let mut batch: Vec<PathBuf> = Vec::with_capacity(GREP_BATCH);
-            let walked = walk_files_visit(&abs_root, |fp| {
-                if st.stop || crate::mcp::cancel_requested() {
-                    st.stop = true;
-                    return false;
-                }
-                batch.push(fp.to_path_buf());
-                if batch.len() >= GREP_BATCH {
-                    grep_batch(&mut batch, &g, threads, &mut scratch, &mut st);
-                }
-                !st.stop
-            });
+            let walked =
+                grep_dir_parallel(&abs_root, &g, threads, &mut batch, &mut scratch, &mut st);
             if !st.stop {
                 grep_batch(&mut batch, &g, threads, &mut scratch, &mut st);
             }

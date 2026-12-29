@@ -711,10 +711,17 @@ pub mod imp {
                 .map(|v| v.get())
                 .unwrap_or(1);
             if n >= 8 && ncpu >= 2 {
-                let nthr = ncpu.min(16);
-                let chunk = n.div_ceil(nthr);
+                let nthr = ncpu.min(16).min(n);
+                // Work-stealing over an atomic cursor: a static chunk split leaves
+                // the other threads idle behind one slow OpenServiceW/QueryServiceConfigW.
+                let pend: &[(String, String, String, u32)] = &pending;
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let done: Vec<std::sync::Mutex<Option<(u32, String, String)>>> =
+                    (0..n).map(|_| std::sync::Mutex::new(None)).collect();
                 std::thread::scope(|scope| {
-                    for (pin, cout) in pending.chunks(chunk).zip(cfgs.chunks_mut(chunk)) {
+                    for _ in 0..nthr {
+                        let next = &next;
+                        let done = &done;
                         scope.spawn(move || {
                             let scm2 = unsafe {
                                 OpenSCManagerW(std::ptr::null(), std::ptr::null(), 0x0001)
@@ -722,15 +729,19 @@ pub mod imp {
                             if scm2.is_null() {
                                 return;
                             }
-                            for (i, p) in pin.iter().enumerate() {
-                                let wn = w(&p.0);
-                                let svc =
-                                    unsafe { OpenServiceW(scm2, wn.as_ptr(), 0x0001 | 0x0004) };
+                            loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= pend.len() {
+                                    break;
+                                }
+                                let wn = w(&pend[i].0);
+                                // QueryServiceConfigW only needs SERVICE_QUERY_CONFIG.
+                                let svc = unsafe { OpenServiceW(scm2, wn.as_ptr(), 0x0001) };
                                 if svc.is_null() {
                                     continue;
                                 }
                                 if let Some(c) = unsafe { query_svc_config(svc) } {
-                                    cout[i] = c;
+                                    *done[i].lock().unwrap() = Some(c);
                                 }
                                 unsafe { CloseServiceHandle(svc) };
                             }
@@ -738,10 +749,15 @@ pub mod imp {
                         });
                     }
                 });
+                for (i, d) in done.into_iter().enumerate() {
+                    if let Some(c) = d.into_inner().unwrap() {
+                        cfgs[i] = c;
+                    }
+                }
             } else {
                 for (i, p) in pending.iter().enumerate() {
                     let wn = w(&p.0);
-                    let svc = unsafe { OpenServiceW(scm, wn.as_ptr(), 0x0001 | 0x0004) };
+                    let svc = unsafe { OpenServiceW(scm, wn.as_ptr(), 0x0001) };
                     if svc.is_null() {
                         continue;
                     }

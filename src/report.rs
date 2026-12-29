@@ -242,33 +242,68 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
                         };
                         let sz = md.len();
                         let mt = mtime_ns(&md);
-                        let path = e.path().to_string_lossy().into_owned();
                         r.lb += sz;
                         r.lf += 1;
                         // Full Ord comparison keeps the top-n sets independent of
-                        // traversal order when sizes / mtimes tie.
-                        let fit = HfItem {
-                            sz,
-                            path: path.clone(),
+                        // traversal order when sizes / mtimes tie. The path string
+                        // is built only when the file can enter a heap (or ties
+                        // with the current worst item).
+                        let mut path: Option<String> = None;
+                        let hf_beats = if topn == 0 {
+                            false
+                        } else if hf_heap.len() < topn {
+                            true
+                        } else {
+                            let Reverse(t) = hf_heap.peek().unwrap();
+                            match sz.cmp(&t.sz) {
+                                Ordering::Greater => true,
+                                Ordering::Less => false,
+                                Ordering::Equal => {
+                                    path = Some(e.path().to_string_lossy().into_owned());
+                                    path.as_deref().unwrap() > t.path.as_str()
+                                }
+                            }
                         };
-                        if hf_heap.len() < topn || hf_heap.peek().is_some_and(|Reverse(t)| fit > *t)
-                        {
+                        let hr_beats = if topn == 0 {
+                            false
+                        } else if hr_heap.len() < topn {
+                            true
+                        } else {
+                            let Reverse(t) = hr_heap.peek().unwrap();
+                            match mt.cmp(&t.mt).then(sz.cmp(&t.sz)) {
+                                Ordering::Greater => true,
+                                Ordering::Less => false,
+                                Ordering::Equal => {
+                                    if path.is_none() {
+                                        path = Some(e.path().to_string_lossy().into_owned());
+                                    }
+                                    path.as_deref().unwrap() > t.path.as_str()
+                                }
+                            }
+                        };
+                        let p = if hf_beats || hr_beats {
+                            path.unwrap_or_else(|| e.path().to_string_lossy().into_owned())
+                        } else {
+                            String::new()
+                        };
+                        if hf_beats {
                             if hf_heap.len() >= topn {
                                 hf_heap.pop();
                             }
-                            hf_heap.push(Reverse(fit));
+                            hf_heap.push(Reverse(HfItem {
+                                sz,
+                                path: p.clone(),
+                            }));
                         }
                         if mt >= cut_ns {
                             r.recent_n += 1;
                             r.recent_bytes += sz;
                         }
-                        let rit = HrItem { mt, sz, path };
-                        if hr_heap.len() < topn || hr_heap.peek().is_some_and(|Reverse(t)| rit > *t)
-                        {
+                        if hr_beats {
                             if hr_heap.len() >= topn {
                                 hr_heap.pop();
                             }
-                            hr_heap.push(Reverse(rit));
+                            hr_heap.push(Reverse(HrItem { mt, sz, path: p }));
                         }
                         let b = age_idx(mt, now0_ns);
                         r.age[b].0 += sz;
