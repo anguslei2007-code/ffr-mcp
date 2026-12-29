@@ -460,56 +460,235 @@ pub fn par_threads() -> usize {
         .clamp(1, 8)
 }
 
-fn par_run<T, F>(n: usize, threads: usize, f: F) -> Vec<T>
+/// How long an idle pool worker spins (with yields) before parking on the
+/// condvar. Waking a parked thread costs hundreds of µs on Windows, which is
+/// more than an idle gap between batches (and more than a small scan's total
+/// work), so short gaps must not park.
+const POOL_IDLE_SPIN: std::time::Duration = std::time::Duration::from_millis(3);
+
+fn pool_spin_pause(tick: u32) {
+    std::hint::spin_loop();
+    if tick & 0xff == 0xff {
+        std::thread::yield_now();
+    }
+}
+
+/// Persistent scoped worker pool for one command: worker threads are spawned
+/// once and reused by every `map` call. Thread creation costs hundreds of µs on
+/// Windows, so the per-batch `thread::scope` that `par_map` used dominated
+/// multi-batch scans (3 batches of tree tools, 15 batches of grep).
+///
+/// `Pool::new(scope, threads, &f)` must be called inside a
+/// `std::thread::scope(|scope| ...)`; `f` must outlive that scope. `map` blocks
+/// until every item is done and returns results in input order.
+pub struct Pool<'scope, T: Send, R: Send> {
+    shared: std::sync::Arc<PoolShared<T, R>>,
+    rx_res: std::sync::mpsc::Receiver<(usize, R)>,
+    /// Deferred worker spawner: called by the first `map` *after* the items
+    /// are queued, so thread creation overlaps with the first batch's work
+    /// (spawning all threads up front serialized ~3.5 ms of thread starts
+    /// before any work started).
+    spawn: Option<Box<dyn FnMut() + 'scope>>,
+}
+
+struct PoolShared<T, R> {
+    queue: std::sync::Mutex<PoolQueue<T>>,
+    /// Items submitted and not yet finished by a worker; `map` waits for zero.
+    /// Atomic so the waiting main thread can poll it while spinning.
+    active: std::sync::atomic::AtomicUsize,
+    /// Bumped after every `map` submission; idle workers poll it while spinning
+    /// and the condvar covers parked ones.
+    epoch: std::sync::atomic::AtomicU64,
+    shutdown: std::sync::atomic::AtomicBool,
+    work_cv: std::sync::Condvar,
+    done_cv: std::sync::Condvar,
+    tx_res: std::sync::mpsc::Sender<(usize, R)>,
+}
+
+struct PoolQueue<T> {
+    items: VecDeque<(usize, T)>,
+    shutdown: bool,
+}
+
+fn pool_worker<T, R, F>(shared: &PoolShared<T, R>, f: &F)
 where
     T: Send,
-    F: Fn(usize) -> T + Sync,
+    R: Send,
+    F: Fn(&T) -> R + ?Sized,
 {
-    if threads <= 1 || n <= 1 {
-        return (0..n).map(f).collect();
+    use std::sync::atomic::Ordering;
+    let mut seen = 0u64;
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        // Grab the next item, waiting if there is none.
+        let (idx, item) = 'get: loop {
+            {
+                let mut g = shared.queue.lock().unwrap();
+                if let Some(j) = g.items.pop_front() {
+                    break 'get j;
+                }
+                let ep = shared.epoch.load(Ordering::Acquire);
+                if ep != seen {
+                    seen = ep;
+                    continue;
+                }
+            }
+            // Idle: spin briefly, then park on the condvar.
+            let deadline = std::time::Instant::now() + POOL_IDLE_SPIN;
+            let mut tick: u32 = 0;
+            loop {
+                if shared.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                if shared.epoch.load(Ordering::Acquire) != seen {
+                    continue 'get;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let mut g = shared.queue.lock().unwrap();
+                    loop {
+                        if g.shutdown {
+                            return;
+                        }
+                        if let Some(j) = g.items.pop_front() {
+                            break 'get j;
+                        }
+                        seen = shared.epoch.load(Ordering::Acquire);
+                        g = shared.work_cv.wait(g).unwrap();
+                    }
+                }
+                tick = tick.wrapping_add(1);
+                pool_spin_pause(tick);
+            }
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&item)));
+        drop(item);
+        match res {
+            Ok(r) => {
+                let _ = shared.tx_res.send((idx, r));
+                if shared.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let g = shared.queue.lock().unwrap();
+                    drop(g);
+                    shared.done_cv.notify_all();
+                }
+            }
+            Err(p) => {
+                // A panicking worker must still release `map` (the missing
+                // result is reported there).
+                shared.active.fetch_sub(1, Ordering::AcqRel);
+                let g = shared.queue.lock().unwrap();
+                drop(g);
+                shared.done_cv.notify_all();
+                std::panic::resume_unwind(p);
+            }
+        }
     }
-    let workers = threads.min(n);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, T)>();
-    let cancel = crate::mcp::current_cancel();
+}
+
+impl<'scope, T: Send, R: Send> Pool<'scope, T, R> {
+    pub fn new<F>(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        threads: usize,
+        f: &'scope F,
+    ) -> Pool<'scope, T, R>
+    where
+        T: 'scope,
+        R: 'scope,
+        F: Fn(&T) -> R + Send + Sync + ?Sized,
     {
-        let next = &next;
-        let f = &f;
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let tx = tx.clone();
+        let threads = threads.max(1);
+        let (tx_res, rx_res) = std::sync::mpsc::channel::<(usize, R)>();
+        let shared = std::sync::Arc::new(PoolShared {
+            queue: std::sync::Mutex::new(PoolQueue {
+                items: VecDeque::new(),
+                shutdown: false,
+            }),
+            active: std::sync::atomic::AtomicUsize::new(0),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+            work_cv: std::sync::Condvar::new(),
+            done_cv: std::sync::Condvar::new(),
+            tx_res,
+        });
+        let cancel = crate::mcp::current_cancel();
+        let spawn_shared = shared.clone();
+        let spawn: Box<dyn FnMut() + 'scope> = Box::new(move || {
+            for _ in 0..threads {
+                let shared = spawn_shared.clone();
                 let cancel = cancel.clone();
                 scope.spawn(move || {
                     crate::mcp::set_current_cancel(cancel);
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        let v = f(i);
-                        if tx.send((i, v)).is_err() {
-                            break;
-                        }
-                    }
+                    pool_worker(&shared, f);
                 });
             }
         });
+        Pool {
+            shared,
+            rx_res,
+            spawn: Some(spawn),
+        }
     }
-    let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
-    for (i, v) in rx.try_iter() {
-        out[i] = Some(v);
+
+    /// Run `f` over `items` on the pool; results keep input order.
+    pub fn map(&mut self, items: Vec<T>) -> Vec<R> {
+        use std::sync::atomic::Ordering;
+        let n = items.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        {
+            let mut g = self.shared.queue.lock().unwrap();
+            g.items.reserve(n);
+            for (i, it) in items.into_iter().enumerate() {
+                g.items.push_back((i, it));
+            }
+            self.shared.active.fetch_add(n, Ordering::AcqRel);
+            self.shared.epoch.fetch_add(1, Ordering::Release);
+        }
+        // Start the workers only now that items are queued: each thread begins
+        // pulling work the moment it starts, overlapping spawn with the batch.
+        if let Some(mut spawn) = self.spawn.take() {
+            spawn();
+        }
+        self.shared.work_cv.notify_all();
+        // Wait for completion: spin while workers are active (they are running
+        // right now), park only if the batch outlasts the spin window.
+        let deadline = std::time::Instant::now() + POOL_IDLE_SPIN;
+        let mut tick: u32 = 0;
+        while self.shared.active.load(Ordering::Acquire) != 0 {
+            if std::time::Instant::now() >= deadline {
+                let mut g = self.shared.queue.lock().unwrap();
+                loop {
+                    if self.shared.active.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    g = self.shared.done_cv.wait(g).unwrap();
+                }
+                break;
+            }
+            tick = tick.wrapping_add(1);
+            pool_spin_pause(tick);
+        }
+        let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
+        for (i, r) in self.rx_res.try_iter() {
+            out[i] = Some(r);
+        }
+        out.into_iter()
+            .map(|v| v.expect("Pool::map: worker result missing"))
+            .collect()
     }
-    out.into_iter()
-        .map(|v| v.expect("par_map: worker result missing"))
-        .collect()
 }
 
-/// Map `f` over `items` on a small thread pool; results keep input order.
-pub fn par_map<T, F>(items: &[String], threads: usize, f: F) -> Vec<T>
-where
-    T: Send,
-    F: Fn(&str) -> T + Sync,
-{
-    let f = &f;
-    par_run(items.len(), threads, |i| f(items[i].as_str()))
+impl<T: Send, R: Send> Drop for Pool<'_, T, R> {
+    fn drop(&mut self) {
+        self.shared
+            .shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+        {
+            let mut g = self.shared.queue.lock().unwrap();
+            g.shutdown = true;
+        }
+        self.shared.work_cv.notify_all();
+    }
 }

@@ -190,186 +190,195 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut q = DirQueue::new(&root, None.or_else(|| st0_pending(&st0)), budget);
     const DIR_BATCH: usize = 256;
     const DIR_PAR_MIN: usize = 32;
-    let mut batch: Vec<String> = Vec::with_capacity(DIR_BATCH);
-    loop {
-        if crate::mcp::cancel_requested() {
-            return Ok(1);
-        }
-        batch.clear();
-        while batch.len() < DIR_BATCH {
-            match q.next() {
-                Some(d) => batch.push(d),
-                None => break,
+    // Per-directory scan → None when read_dir fails (one error), else the
+    // directory's own counters plus its top-n candidates.
+    let scan = |d: &String| -> Option<RepDir> {
+        let rd = fs::read_dir(d).ok()?;
+        let mut r = RepDir {
+            subdirs: Vec::new(),
+            errs: 0,
+            lb: 0,
+            lf: 0,
+            hf: Vec::new(),
+            hr: Vec::new(),
+            age: [(0, 0); 5],
+            recent_n: 0,
+            recent_bytes: 0,
+        };
+        let mut hf_heap: BinaryHeap<Reverse<HfItem>> = BinaryHeap::new();
+        let mut hr_heap: BinaryHeap<Reverse<HrItem>> = BinaryHeap::new();
+        for (ent_idx, ent) in rd.enumerate() {
+            if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
+                break;
             }
-        }
-        if batch.is_empty() {
-            break;
-        }
-        // Per-directory scan → None when read_dir fails (one error), else the
-        // directory's own counters plus its top-n candidates.
-        let scan = |d: &str| -> Option<RepDir> {
-            let rd = fs::read_dir(d).ok()?;
-            let mut r = RepDir {
-                subdirs: Vec::new(),
-                errs: 0,
-                lb: 0,
-                lf: 0,
-                hf: Vec::new(),
-                hr: Vec::new(),
-                age: [(0, 0); 5],
-                recent_n: 0,
-                recent_bytes: 0,
+            let e = match ent {
+                Ok(e) => e,
+                Err(_) => continue,
             };
-            let mut hf_heap: BinaryHeap<Reverse<HfItem>> = BinaryHeap::new();
-            let mut hr_heap: BinaryHeap<Reverse<HrItem>> = BinaryHeap::new();
-            for (ent_idx, ent) in rd.enumerate() {
-                if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
-                    break;
-                }
-                let e = match ent {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                match classify_entry(&e) {
-                    Some('d') => r.subdirs.push(e.path().to_string_lossy().into_owned()),
-                    Some(_) => {
-                        let md = match e.metadata() {
-                            Ok(m) => m,
-                            Err(_) => {
-                                r.errs += 1;
-                                continue;
+            match classify_entry(&e) {
+                Some('d') => r.subdirs.push(e.path().to_string_lossy().into_owned()),
+                Some(_) => {
+                    let md = match e.metadata() {
+                        Ok(m) => m,
+                        Err(_) => {
+                            r.errs += 1;
+                            continue;
+                        }
+                    };
+                    let sz = md.len();
+                    let mt = mtime_ns(&md);
+                    r.lb += sz;
+                    r.lf += 1;
+                    // Full Ord comparison keeps the top-n sets independent of
+                    // traversal order when sizes / mtimes tie. The path string
+                    // is built only when the file can enter a heap (or ties
+                    // with the current worst item).
+                    let mut path: Option<String> = None;
+                    let hf_beats = if topn == 0 {
+                        false
+                    } else if hf_heap.len() < topn {
+                        true
+                    } else {
+                        let Reverse(t) = hf_heap.peek().unwrap();
+                        match sz.cmp(&t.sz) {
+                            Ordering::Greater => true,
+                            Ordering::Less => false,
+                            Ordering::Equal => {
+                                path = Some(e.path().to_string_lossy().into_owned());
+                                path.as_deref().unwrap() > t.path.as_str()
                             }
-                        };
-                        let sz = md.len();
-                        let mt = mtime_ns(&md);
-                        r.lb += sz;
-                        r.lf += 1;
-                        // Full Ord comparison keeps the top-n sets independent of
-                        // traversal order when sizes / mtimes tie. The path string
-                        // is built only when the file can enter a heap (or ties
-                        // with the current worst item).
-                        let mut path: Option<String> = None;
-                        let hf_beats = if topn == 0 {
-                            false
-                        } else if hf_heap.len() < topn {
-                            true
-                        } else {
-                            let Reverse(t) = hf_heap.peek().unwrap();
-                            match sz.cmp(&t.sz) {
-                                Ordering::Greater => true,
-                                Ordering::Less => false,
-                                Ordering::Equal => {
+                        }
+                    };
+                    let hr_beats = if topn == 0 {
+                        false
+                    } else if hr_heap.len() < topn {
+                        true
+                    } else {
+                        let Reverse(t) = hr_heap.peek().unwrap();
+                        match mt.cmp(&t.mt).then(sz.cmp(&t.sz)) {
+                            Ordering::Greater => true,
+                            Ordering::Less => false,
+                            Ordering::Equal => {
+                                if path.is_none() {
                                     path = Some(e.path().to_string_lossy().into_owned());
-                                    path.as_deref().unwrap() > t.path.as_str()
                                 }
+                                path.as_deref().unwrap() > t.path.as_str()
                             }
-                        };
-                        let hr_beats = if topn == 0 {
-                            false
-                        } else if hr_heap.len() < topn {
-                            true
-                        } else {
-                            let Reverse(t) = hr_heap.peek().unwrap();
-                            match mt.cmp(&t.mt).then(sz.cmp(&t.sz)) {
-                                Ordering::Greater => true,
-                                Ordering::Less => false,
-                                Ordering::Equal => {
-                                    if path.is_none() {
-                                        path = Some(e.path().to_string_lossy().into_owned());
-                                    }
-                                    path.as_deref().unwrap() > t.path.as_str()
-                                }
-                            }
-                        };
-                        let p = if hf_beats || hr_beats {
-                            path.unwrap_or_else(|| e.path().to_string_lossy().into_owned())
-                        } else {
-                            String::new()
-                        };
-                        if hf_beats {
-                            if hf_heap.len() >= topn {
-                                hf_heap.pop();
-                            }
-                            hf_heap.push(Reverse(HfItem {
-                                sz,
-                                path: p.clone(),
-                            }));
                         }
-                        if mt >= cut_ns {
-                            r.recent_n += 1;
-                            r.recent_bytes += sz;
+                    };
+                    let p = if hf_beats || hr_beats {
+                        path.unwrap_or_else(|| e.path().to_string_lossy().into_owned())
+                    } else {
+                        String::new()
+                    };
+                    if hf_beats {
+                        if hf_heap.len() >= topn {
+                            hf_heap.pop();
                         }
-                        if hr_beats {
-                            if hr_heap.len() >= topn {
-                                hr_heap.pop();
-                            }
-                            hr_heap.push(Reverse(HrItem { mt, sz, path: p }));
+                        hf_heap.push(Reverse(HfItem {
+                            sz,
+                            path: p.clone(),
+                        }));
+                    }
+                    if mt >= cut_ns {
+                        r.recent_n += 1;
+                        r.recent_bytes += sz;
+                    }
+                    if hr_beats {
+                        if hr_heap.len() >= topn {
+                            hr_heap.pop();
                         }
-                        let b = age_idx(mt, now0_ns);
-                        r.age[b].0 += sz;
-                        r.age[b].1 += 1;
+                        hr_heap.push(Reverse(HrItem { mt, sz, path: p }));
                     }
-                    None => {}
+                    let b = age_idx(mt, now0_ns);
+                    r.age[b].0 += sz;
+                    r.age[b].1 += 1;
                 }
+                None => {}
             }
-            r.hf = hf_heap.into_iter().map(|Reverse(it)| it).collect();
-            r.hr = hr_heap.into_iter().map(|Reverse(it)| it).collect();
-            Some(r)
-        };
-        let results: Vec<Option<RepDir>> = if threads > 1 && batch.len() >= DIR_PAR_MIN {
-            crate::fsops::par_map(&batch, threads, scan)
-        } else {
-            batch.iter().map(|d| scan(d.as_str())).collect()
-        };
-        for (i, res) in results.into_iter().enumerate() {
-            let r = match res {
-                Some(r) => r,
-                None => {
-                    errors += 1;
-                    continue;
-                }
-            };
-            let RepDir {
-                subdirs,
-                errs,
-                lb,
-                lf,
-                hf: dhf,
-                hr: dhr,
-                age: dage,
-                recent_n: drn,
-                recent_bytes: drb,
-            } = r;
-            for s in subdirs {
-                q.push(s);
-            }
-            errors += errs;
-            for b in 0..5 {
-                age[b].0 += dage[b].0;
-                age[b].1 += dage[b].1;
-            }
-            recent_n += drn;
-            recent_bytes += drb;
-            for it in dhf {
-                if hf.len() < topn || hf.peek().is_some_and(|Reverse(t)| it > *t) {
-                    if hf.len() >= topn {
-                        hf.pop();
-                    }
-                    hf.push(Reverse(it));
-                }
-            }
-            for it in dhr {
-                if hr.len() < topn || hr.peek().is_some_and(|Reverse(t)| it > *t) {
-                    if hr.len() >= topn {
-                        hr.pop();
-                    }
-                    hr.push(Reverse(it));
-                }
-            }
-            let cur = local.entry(batch[i].clone()).or_insert((0, 0));
-            cur.0 += lb;
-            cur.1 += lf;
         }
+        r.hf = hf_heap.into_iter().map(|Reverse(it)| it).collect();
+        r.hr = hr_heap.into_iter().map(|Reverse(it)| it).collect();
+        Some(r)
+    };
+    let cancelled = std::thread::scope(|scope| {
+        let mut pool: Option<crate::fsops::Pool<'_, String, Option<RepDir>>> = None;
+        let mut batch: Vec<String> = Vec::with_capacity(DIR_BATCH);
+        loop {
+            if crate::mcp::cancel_requested() {
+                return true;
+            }
+            batch.clear();
+            while batch.len() < DIR_BATCH {
+                match q.next() {
+                    Some(d) => batch.push(d),
+                    None => break,
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let dirs = std::mem::take(&mut batch);
+            let results: Vec<Option<RepDir>> = if threads > 1 && dirs.len() >= DIR_PAR_MIN {
+                let p = pool.get_or_insert_with(|| crate::fsops::Pool::new(scope, threads, &scan));
+                p.map(dirs.clone())
+            } else {
+                dirs.iter().map(&scan).collect()
+            };
+            for (i, res) in results.into_iter().enumerate() {
+                let r = match res {
+                    Some(r) => r,
+                    None => {
+                        errors += 1;
+                        continue;
+                    }
+                };
+                let RepDir {
+                    subdirs,
+                    errs,
+                    lb,
+                    lf,
+                    hf: dhf,
+                    hr: dhr,
+                    age: dage,
+                    recent_n: drn,
+                    recent_bytes: drb,
+                } = r;
+                for s in subdirs {
+                    q.push(s);
+                }
+                errors += errs;
+                for b in 0..5 {
+                    age[b].0 += dage[b].0;
+                    age[b].1 += dage[b].1;
+                }
+                recent_n += drn;
+                recent_bytes += drb;
+                for it in dhf {
+                    if hf.len() < topn || hf.peek().is_some_and(|Reverse(t)| it > *t) {
+                        if hf.len() >= topn {
+                            hf.pop();
+                        }
+                        hf.push(Reverse(it));
+                    }
+                }
+                for it in dhr {
+                    if hr.len() < topn || hr.peek().is_some_and(|Reverse(t)| it > *t) {
+                        if hr.len() >= topn {
+                            hr.pop();
+                        }
+                        hr.push(Reverse(it));
+                    }
+                }
+                let cur = local.entry(dirs[i].clone()).or_insert((0, 0));
+                cur.0 += lb;
+                cur.1 += lf;
+            }
+        }
+        false
+    });
+    if cancelled {
+        return Ok(1);
     }
     let elapsed = elapsed0 + t0.elapsed().as_secs_f64();
     let paused = q.is_paused();

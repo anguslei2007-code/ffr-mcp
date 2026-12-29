@@ -306,11 +306,10 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
     let threads = crate::fsops::par_threads();
     const DIR_BATCH: usize = 256;
     const DIR_PAR_MIN: usize = 32;
-    let mut batch_dirs: Vec<String> = Vec::with_capacity(DIR_BATCH);
     // Per-directory scan → None when read_dir fails (one error), else the rows
     // to insert and the subdirectories to descend into.  The SQLite writes stay
     // on this thread; only the filesystem walk is parallel.
-    let scan = |d: &str| -> Option<IdxDir> {
+    let scan = |d: &String| -> Option<IdxDir> {
         let rd = fs::read_dir(d).ok()?;
         let mut out = IdxDir {
             rows: Vec::new(),
@@ -364,61 +363,71 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
         }
         Some(out)
     };
-    let mut big_dirs: Vec<String> = Vec::new();
-    while !stack.is_empty() {
-        if crate::mcp::cancel_requested() {
-            return Err("ff index: cancelled".to_string());
-        }
-        batch_dirs.clear();
-        while batch_dirs.len() < DIR_BATCH {
-            match stack.pop() {
-                Some(d) => batch_dirs.push(d),
-                None => break,
+    let res = std::thread::scope(|scope| -> Result<bool, String> {
+        let mut pool: Option<crate::fsops::Pool<'_, String, Option<IdxDir>>> = None;
+        let mut batch_dirs: Vec<String> = Vec::with_capacity(DIR_BATCH);
+        let mut big_dirs: Vec<String> = Vec::new();
+        while !stack.is_empty() {
+            if crate::mcp::cancel_requested() {
+                return Ok(true);
             }
-        }
-        let results: Vec<Option<IdxDir>> = if threads > 1 && batch_dirs.len() >= DIR_PAR_MIN {
-            crate::fsops::par_map(&batch_dirs, threads, scan)
-        } else {
-            batch_dirs.iter().map(|d| scan(d.as_str())).collect()
-        };
-        big_dirs.clear();
-        for (di, res) in results.into_iter().enumerate() {
-            let out = match res {
-                Some(o) => o,
-                None => {
-                    errors += 1;
+            batch_dirs.clear();
+            while batch_dirs.len() < DIR_BATCH {
+                match stack.pop() {
+                    Some(d) => batch_dirs.push(d),
+                    None => break,
+                }
+            }
+            let cur = std::mem::take(&mut batch_dirs);
+            let results: Vec<Option<IdxDir>> = if threads > 1 && cur.len() >= DIR_PAR_MIN {
+                let p = pool.get_or_insert_with(|| crate::fsops::Pool::new(scope, threads, &scan));
+                p.map(cur.clone())
+            } else {
+                cur.iter().map(&scan).collect()
+            };
+            big_dirs.clear();
+            for (di, res) in results.into_iter().enumerate() {
+                let out = match res {
+                    Some(o) => o,
+                    None => {
+                        errors += 1;
+                        continue;
+                    }
+                };
+                errors += out.errs;
+                if out.too_big {
+                    big_dirs.push(cur[di].clone());
                     continue;
                 }
-            };
-            errors += out.errs;
-            if out.too_big {
-                big_dirs.push(batch_dirs[di].clone());
-                continue;
+                for d in out.subs {
+                    stack.push(d);
+                }
+                index_emit_rows(
+                    out.rows, &mut ins, &conn, &mut batch, &mut files, &mut dirs, &mut total,
+                )?;
             }
-            for d in out.subs {
-                stack.push(d);
+            for d in &big_dirs {
+                index_walk_big_dir(
+                    d,
+                    &excl_g,
+                    &mut stack,
+                    &mut ins,
+                    &conn,
+                    &mut batch,
+                    &mut files,
+                    &mut dirs,
+                    &mut total,
+                    &mut errors,
+                )?;
             }
-            index_emit_rows(
-                out.rows, &mut ins, &conn, &mut batch, &mut files, &mut dirs, &mut total,
-            )?;
+            if crate::mcp::cancel_requested() {
+                return Ok(true);
+            }
         }
-        for d in &big_dirs {
-            index_walk_big_dir(
-                d,
-                &excl_g,
-                &mut stack,
-                &mut ins,
-                &conn,
-                &mut batch,
-                &mut files,
-                &mut dirs,
-                &mut total,
-                &mut errors,
-            )?;
-        }
-        if crate::mcp::cancel_requested() {
-            return Err("ff index: cancelled".to_string());
-        }
+        Ok(false)
+    });
+    if res? {
+        return Err("ff index: cancelled".to_string());
     }
     batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     for (p, kk, s, m) in batch.drain(..) {

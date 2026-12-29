@@ -136,157 +136,168 @@ pub fn cmd_find(a: &Args, cx: &mut Ctx) -> CmdResult {
     // The pool scans a whole batch before merging rows; below this --limit
     // (the default is 200) stay serial so the exact early stop is preserved.
     const FIND_POOL_MIN_LIMIT: i64 = 2048;
-    let mut batch: Vec<String> = Vec::with_capacity(DIR_BATCH);
-    'outer: loop {
-        if crate::mcp::cancel_requested() {
-            return Ok(1);
-        }
-        batch.clear();
-        while batch.len() < DIR_BATCH {
-            match q.next() {
-                Some(d) => batch.push(d),
-                None => break,
+    // Per-directory scan → None when read_dir fails (one error), else the
+    // matched rows plus the subdirectories to enqueue.  `cap` bounds the
+    // rows collected in this directory (0 = unlimited).
+    let scan = |d: &String, cap: i64| -> Option<FindDir> {
+        let rd = fs::read_dir(d).ok()?;
+        let mut fd = FindDir {
+            subdirs: Vec::new(),
+            rows: Vec::new(),
+            errs: 0,
+            scanned: 0,
+        };
+        for (ent_idx, ent) in rd.enumerate() {
+            if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
+                break;
             }
-        }
-        if batch.is_empty() {
-            break;
-        }
-        // Per-directory scan → None when read_dir fails (one error), else the
-        // matched rows plus the subdirectories to enqueue.  `cap` bounds the
-        // rows collected in this directory (0 = unlimited).
-        let scan = |d: &str, cap: i64| -> Option<FindDir> {
-            let rd = fs::read_dir(d).ok()?;
-            let mut fd = FindDir {
-                subdirs: Vec::new(),
-                rows: Vec::new(),
-                errs: 0,
-                scanned: 0,
+            if cap != 0 && fd.rows.len() as i64 >= cap {
+                break;
+            }
+            let e = match ent {
+                Ok(e) => e,
+                Err(_) => continue,
             };
-            for (ent_idx, ent) in rd.enumerate() {
-                if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
-                    break;
+            let k = match classify_entry(&e) {
+                Some(k) => k,
+                None => continue,
+            };
+            if k == 'd' {
+                fd.subdirs.push(e.path().to_string_lossy().into_owned());
+            }
+            fd.scanned += 1;
+            if let Some(ft) = &ftype {
+                if *ft != k.to_string() {
+                    continue;
                 }
-                if cap != 0 && fd.rows.len() as i64 >= cap {
-                    break;
+            }
+            if let Some(g) = &matcher {
+                if !g.is_match(&e.file_name().to_string_lossy()) {
+                    continue;
                 }
-                let e = match ent {
-                    Ok(e) => e,
+            }
+            let md = if need_stat {
+                match e.metadata() {
+                    Ok(m) => Some(m),
                     Err(_) => continue,
-                };
-                let k = match classify_entry(&e) {
-                    Some(k) => k,
-                    None => continue,
-                };
-                if k == 'd' {
-                    fd.subdirs.push(e.path().to_string_lossy().into_owned());
                 }
-                fd.scanned += 1;
-                if let Some(ft) = &ftype {
-                    if *ft != k.to_string() {
+            } else {
+                None
+            };
+            if k == 'f' {
+                if let Some(m) = &md {
+                    if min_size != 0.0 && m.len() < minb {
                         continue;
                     }
-                }
-                if let Some(g) = &matcher {
-                    if !g.is_match(&e.file_name().to_string_lossy()) {
-                        continue;
-                    }
-                }
-                let md = if need_stat {
-                    match e.metadata() {
-                        Ok(m) => Some(m),
-                        Err(_) => continue,
-                    }
-                } else {
-                    None
-                };
-                if k == 'f' {
-                    if let Some(m) = &md {
-                        if min_size != 0.0 && m.len() < minb {
+                    if let Some(mb) = maxb {
+                        if m.len() > mb {
                             continue;
                         }
-                        if let Some(mb) = maxb {
-                            if m.len() > mb {
-                                continue;
+                    }
+                }
+            }
+            if let (Some(cn), Some(m)) = (cutoff_ns, &md) {
+                if mtime_ns(m) < cn {
+                    continue;
+                }
+            }
+            let mut pairs: Vec<(&str, Value)> = vec![
+                ("path", vs_owned(e.path().to_string_lossy().into_owned())),
+                ("kind", vs_owned(k.to_string())),
+            ];
+            if let Some(m) = &md {
+                let sz = if k == 'f' { m.len() } else { 0 };
+                let secs = mtime_ns(m) / 1_000_000_000;
+                pairs.push(("size", jnum_u(sz)));
+                pairs.push(("mtime", jnum_i(secs)));
+                pairs.push(("time", vs_owned(tstr(secs))));
+            }
+            fd.rows.push(obj(pairs));
+        }
+        Some(fd)
+    };
+    let pool_scan = |d: &String| -> Option<FindDir> { scan(d, limit) };
+    let merge_fd = |fd: FindDir,
+                    results: &mut Vec<Value>,
+                    q: &mut DirQueue,
+                    errors: &mut i64,
+                    scanned: &mut u64|
+     -> bool {
+        for s in fd.subdirs {
+            q.push(s);
+        }
+        *errors += fd.errs;
+        *scanned += fd.scanned;
+        for r in fd.rows {
+            results.push(r);
+            if limit != 0 && results.len() as i64 >= limit {
+                return true;
+            }
+        }
+        false
+    };
+    type FindScan = Option<FindDir>;
+    let cancelled = std::thread::scope(|scope| {
+        let mut pool: Option<crate::fsops::Pool<'_, String, FindScan>> = None;
+        let mut batch: Vec<String> = Vec::with_capacity(DIR_BATCH);
+        'outer: loop {
+            if crate::mcp::cancel_requested() {
+                return true;
+            }
+            batch.clear();
+            while batch.len() < DIR_BATCH {
+                match q.next() {
+                    Some(d) => batch.push(d),
+                    None => break,
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            // Stat-free find is cheap per entry; only pay for a pool once the tree
+            // is clearly large (many queued dirs or already-processed dirs).
+            let big_tree = q.done >= 128 || q.q.len() >= 128;
+            let pool_ok = big_tree && limit >= FIND_POOL_MIN_LIMIT;
+            if threads > 1 && batch.len() >= DIR_PAR_MIN && pool_ok {
+                let p =
+                    pool.get_or_insert_with(|| crate::fsops::Pool::new(scope, threads, &pool_scan));
+                let batch_res = p.map(std::mem::take(&mut batch));
+                for res in batch_res {
+                    match res {
+                        Some(fd) => {
+                            if merge_fd(fd, &mut results, &mut q, &mut errors, &mut scanned) {
+                                truncated = true;
+                                break 'outer;
                             }
                         }
+                        None => errors += 1,
                     }
                 }
-                if let (Some(cn), Some(m)) = (cutoff_ns, &md) {
-                    if mtime_ns(m) < cn {
-                        continue;
-                    }
-                }
-                let mut pairs: Vec<(&str, Value)> = vec![
-                    ("path", vs_owned(e.path().to_string_lossy().into_owned())),
-                    ("kind", vs_owned(k.to_string())),
-                ];
-                if let Some(m) = &md {
-                    let sz = if k == 'f' { m.len() } else { 0 };
-                    let secs = mtime_ns(m) / 1_000_000_000;
-                    pairs.push(("size", jnum_u(sz)));
-                    pairs.push(("mtime", jnum_i(secs)));
-                    pairs.push(("time", vs_owned(tstr(secs))));
-                }
-                fd.rows.push(obj(pairs));
-            }
-            Some(fd)
-        };
-        // Stat-free find is cheap per entry; only pay for a pool once the tree
-        // is clearly large (many queued dirs or already-processed dirs).
-        let big_tree = q.done >= 128 || q.q.len() >= 128;
-        let pool_ok = big_tree && limit >= FIND_POOL_MIN_LIMIT;
-        let merge_fd = |fd: FindDir,
-                        results: &mut Vec<Value>,
-                        q: &mut DirQueue,
-                        errors: &mut i64,
-                        scanned: &mut u64|
-         -> bool {
-            for s in fd.subdirs {
-                q.push(s);
-            }
-            *errors += fd.errs;
-            *scanned += fd.scanned;
-            for r in fd.rows {
-                results.push(r);
-                if limit != 0 && results.len() as i64 >= limit {
-                    return true;
-                }
-            }
-            false
-        };
-        if threads > 1 && batch.len() >= DIR_PAR_MIN && pool_ok {
-            let batch_res = crate::fsops::par_map(&batch, threads, |d: &str| scan(d, limit));
-            for res in batch_res {
-                match res {
-                    Some(fd) => {
-                        if merge_fd(fd, &mut results, &mut q, &mut errors, &mut scanned) {
-                            truncated = true;
-                            break 'outer;
+            } else {
+                // Sequential: merge dir by dir so --limit stops the walk at the
+                // same entry as before (no look-ahead scanning past the limit).
+                for d in &batch {
+                    let cap = if limit == 0 {
+                        0
+                    } else {
+                        (limit - results.len() as i64).max(1)
+                    };
+                    match scan(d, cap) {
+                        Some(fd) => {
+                            if merge_fd(fd, &mut results, &mut q, &mut errors, &mut scanned) {
+                                truncated = true;
+                                break 'outer;
+                            }
                         }
+                        None => errors += 1,
                     }
-                    None => errors += 1,
-                }
-            }
-        } else {
-            // Sequential: merge dir by dir so --limit stops the walk at the
-            // same entry as before (no look-ahead scanning past the limit).
-            for d in &batch {
-                let cap = if limit == 0 {
-                    0
-                } else {
-                    (limit - results.len() as i64).max(1)
-                };
-                match scan(d.as_str(), cap) {
-                    Some(fd) => {
-                        if merge_fd(fd, &mut results, &mut q, &mut errors, &mut scanned) {
-                            truncated = true;
-                            break 'outer;
-                        }
-                    }
-                    None => errors += 1,
                 }
             }
         }
+        false
+    });
+    if cancelled {
+        return Ok(1);
     }
     let elapsed = elapsed0 + t0.elapsed().as_secs_f64();
     let paused = q.is_paused() && !truncated;

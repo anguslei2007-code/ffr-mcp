@@ -803,6 +803,12 @@ const FILE_OUT_CAP: usize = 8 * 1024 * 1024;
 /// the serial streaming path, so one batch holds at most ~16 MiB of output).
 const BATCH_OUT_BUDGET: usize = 16 * 1024 * 1024;
 
+thread_local! {
+    /// Per-worker 8 KiB head buffer for pooled scans (persists across batches
+    /// on the persistent pool workers, one per worker thread).
+    static GREP_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; 8192]);
+}
+
 struct CapBuf {
     buf: Vec<u8>,
     cap: usize,
@@ -893,72 +899,33 @@ fn grep_one_collect(
     }
 }
 
-fn grep_batch_parallel(
-    batch: &[PathBuf],
-    g: &GrepCtx<'_>,
-    threads: usize,
-    binary: bool,
-    maxb: Option<u64>,
-) -> Vec<Option<FileOut>> {
-    let n = batch.len();
-    let workers = threads.min(n);
-    let next = AtomicUsize::new(0);
-    let budget = Arc::new(AtomicUsize::new(BATCH_OUT_BUDGET));
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, FileOut)>();
-    let cancel = crate::mcp::current_cancel();
-    {
-        let next = &next;
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let tx = tx.clone();
-                let cancel = cancel.clone();
-                let budget = budget.clone();
-                scope.spawn(move || {
-                    crate::mcp::set_current_cancel(cancel);
-                    let mut scratch = vec![0u8; 8192];
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        if crate::mcp::cancel_requested() {
-                            break;
-                        }
-                        let out = grep_one_collect(
-                            &batch[i],
-                            g,
-                            &mut scratch,
-                            binary,
-                            maxb,
-                            budget.clone(),
-                        );
-                        let stop = out.stop;
-                        if tx.send((i, out)).is_err() {
-                            break;
-                        }
-                        if stop {
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-    }
-    let mut out: Vec<Option<FileOut>> = (0..n).map(|_| None).collect();
-    for (i, o) in rx.try_iter() {
-        out[i] = Some(o);
-    }
-    out
+/// Grep scan pool created on first use: small greps (no batch reaching
+/// GREP_PAR_MIN files) never spawn the worker threads.
+struct LazyPool<'a> {
+    pool: Option<crate::fsops::Pool<'a, PathBuf, Option<FileOut>>>,
+    make: Box<dyn FnMut() -> crate::fsops::Pool<'a, PathBuf, Option<FileOut>> + 'a>,
 }
 
-/// Run one buffered batch: sequentially for tiny batches, else on a pool, and
-/// merge in original file order so output and counters match a serial walk.
+impl<'a> LazyPool<'a> {
+    fn get(&mut self) -> &mut crate::fsops::Pool<'a, PathBuf, Option<FileOut>> {
+        if self.pool.is_none() {
+            self.pool = Some((self.make)());
+        }
+        self.pool.as_mut().unwrap()
+    }
+}
+
+/// Run one buffered batch on the persistent pool (sequentially for tiny
+/// batches) and merge in original file order so output and counters match a
+/// serial walk.
 fn grep_batch(
     batch: &mut Vec<PathBuf>,
     g: &GrepCtx<'_>,
     threads: usize,
     scratch: &mut [u8],
     st: &mut GrepState<'_>,
+    pool: &mut LazyPool<'_>,
+    budget: &Arc<AtomicUsize>,
 ) {
     if batch.is_empty() {
         return;
@@ -973,7 +940,9 @@ fn grep_batch(
         batch.clear();
         return;
     }
-    let results = grep_batch_parallel(batch, g, threads, st.binary, st.maxb);
+    budget.store(BATCH_OUT_BUDGET, Ordering::Relaxed);
+    let items = std::mem::take(batch);
+    let results = pool.get().map(items.clone());
     for (i, o) in results.into_iter().enumerate() {
         if st.stop || st.fatal.is_some() {
             break;
@@ -982,8 +951,8 @@ fn grep_batch(
         if o.overflow {
             // Rare: this file alone would buffer more than FILE_OUT_CAP; re-run
             // it on the main thread, streaming straight to the real output.
-            if i < batch.len() {
-                grep_one_file(&batch[i], g, scratch, st);
+            if i < items.len() {
+                grep_one_file(&items[i], g, scratch, st);
             }
             continue;
         }
@@ -1010,6 +979,7 @@ fn grep_batch(
 /// directory in readdir order, subdirectories pushed in readdir order and
 /// popped LIFO) and feeds the existing grep pool in batches.
 /// Returns false when the walk was cancelled / stopped.
+#[allow(clippy::too_many_arguments)]
 fn grep_dir_parallel(
     abs_root: &Path,
     g: &GrepCtx<'_>,
@@ -1017,6 +987,8 @@ fn grep_dir_parallel(
     batch: &mut Vec<PathBuf>,
     scratch: &mut [u8],
     st: &mut GrepState<'_>,
+    pool: &mut LazyPool<'_>,
+    budget: &Arc<AtomicUsize>,
 ) -> bool {
     use std::collections::{HashMap, HashSet};
     use std::sync::mpsc;
@@ -1129,7 +1101,7 @@ fn grep_dir_parallel(
                 }
                 batch.push(f);
                 if batch.len() >= GREP_BATCH {
-                    grep_batch(batch, g, threads, scratch, st);
+                    grep_batch(batch, g, threads, scratch, st, pool, budget);
                     if st.stop {
                         walked = false;
                         break;
@@ -1242,46 +1214,91 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
     // Parallel file pool only where per-file output is pure rows: `max` and
     // `files_only` need the serial early-stop / dedup arbitration.
     let parallel_ok = !files_only && max == 0 && threads > 1;
-
-    'outer: for root in &paths {
-        reject_device_path("grep", root)?;
+    let budget = Arc::new(AtomicUsize::new(BATCH_OUT_BUDGET));
+    // Pooled scan closure: persistent workers (spawned once per command) call
+    // it with a per-worker thread-local scratch buffer and the per-batch output
+    // budget shared with main (reset before every batch).
+    let pool_f = |p: &PathBuf| -> Option<FileOut> {
         if crate::mcp::cancel_requested() {
-            st.stop = true;
-            break 'outer;
+            return None;
         }
-        let is_file = fs::metadata(root).map(|m| m.is_file()).unwrap_or(false);
-        if is_file {
-            grep_one_file(Path::new(root), &g, &mut scratch, &mut st);
-            if st.stop || st.fatal.is_some() {
+        GREP_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            Some(grep_one_collect(
+                p,
+                &g,
+                &mut s,
+                binary,
+                maxb,
+                budget.clone(),
+            ))
+        })
+    };
+
+    let pool_f_ref = &pool_f;
+    let res: Result<(), String> = std::thread::scope(|scope| {
+        let mut pool = LazyPool {
+            pool: None,
+            make: Box::new(move || crate::fsops::Pool::new(scope, threads, pool_f_ref)),
+        };
+        'outer: for root in &paths {
+            reject_device_path("grep", root)?;
+            if crate::mcp::cancel_requested() {
+                st.stop = true;
                 break 'outer;
             }
-        } else if parallel_ok {
-            // Python's walk() starts from os.path.abspath(root): dir roots print absolute paths
-            let abs_root = py_abspath(root);
-            let mut batch: Vec<PathBuf> = Vec::with_capacity(GREP_BATCH);
-            let walked =
-                grep_dir_parallel(&abs_root, &g, threads, &mut batch, &mut scratch, &mut st);
-            if !st.stop {
-                grep_batch(&mut batch, &g, threads, &mut scratch, &mut st);
-            }
-            if !walked || st.stop {
-                break 'outer;
-            }
-        } else {
-            let abs_root = py_abspath(root);
-            let stop = walk_files_visit(&abs_root, |fp| {
-                if st.stop || crate::mcp::cancel_requested() {
-                    st.stop = true;
-                    return false;
+            let is_file = fs::metadata(root).map(|m| m.is_file()).unwrap_or(false);
+            if is_file {
+                grep_one_file(Path::new(root), &g, &mut scratch, &mut st);
+                if st.stop || st.fatal.is_some() {
+                    break 'outer;
                 }
-                grep_one_file(fp, &g, &mut scratch, &mut st);
-                !st.stop
-            });
-            if !stop || st.stop {
-                break 'outer;
+            } else if parallel_ok {
+                // Python's walk() starts from os.path.abspath(root): dir roots print absolute paths
+                let abs_root = py_abspath(root);
+                let mut batch: Vec<PathBuf> = Vec::with_capacity(GREP_BATCH);
+                let walked = grep_dir_parallel(
+                    &abs_root,
+                    &g,
+                    threads,
+                    &mut batch,
+                    &mut scratch,
+                    &mut st,
+                    &mut pool,
+                    &budget,
+                );
+                if !st.stop {
+                    grep_batch(
+                        &mut batch,
+                        &g,
+                        threads,
+                        &mut scratch,
+                        &mut st,
+                        &mut pool,
+                        &budget,
+                    );
+                }
+                if !walked || st.stop {
+                    break 'outer;
+                }
+            } else {
+                let abs_root = py_abspath(root);
+                let stop = walk_files_visit(&abs_root, |fp| {
+                    if st.stop || crate::mcp::cancel_requested() {
+                        st.stop = true;
+                        return false;
+                    }
+                    grep_one_file(fp, &g, &mut scratch, &mut st);
+                    !st.stop
+                });
+                if !stop || st.stop {
+                    break 'outer;
+                }
             }
         }
-    }
+        Ok(())
+    });
+    res?;
 
     if let Some(msg) = st.fatal.take() {
         return Err(msg);

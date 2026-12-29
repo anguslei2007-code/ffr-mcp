@@ -142,119 +142,128 @@ pub fn cmd_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut q = DirQueue::new(&root, pending, budget);
     const DIR_BATCH: usize = 256;
     const DIR_PAR_MIN: usize = 32;
-    let mut batch: Vec<String> = Vec::with_capacity(DIR_BATCH);
-    loop {
-        if crate::mcp::cancel_requested() {
-            return Ok(1);
-        }
-        batch.clear();
-        while batch.len() < DIR_BATCH {
-            match q.next() {
-                Some(d) => batch.push(d),
-                None => break,
+    // Per-directory scan → None when read_dir fails, else
+    // (subdirs, entry_errors, scanned_files, qualifying items of this dir).
+    let scan = |d: &String| -> Option<(Vec<String>, i64, u64, Vec<RecentItem>)> {
+        let rd = fs::read_dir(d).ok()?;
+        let mut subdirs: Vec<String> = Vec::new();
+        let mut errs: i64 = 0;
+        let mut sc: u64 = 0;
+        let mut top_here: BinaryHeap<Reverse<RecentItem>> = BinaryHeap::new();
+        for (ent_idx, ent) in rd.enumerate() {
+            if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
+                break;
             }
-        }
-        if batch.is_empty() {
-            break;
-        }
-        // Per-directory scan → None when read_dir fails, else
-        // (subdirs, entry_errors, scanned_files, qualifying items of this dir).
-        let scan = |d: &str| -> Option<(Vec<String>, i64, u64, Vec<RecentItem>)> {
-            let rd = fs::read_dir(d).ok()?;
-            let mut subdirs: Vec<String> = Vec::new();
-            let mut errs: i64 = 0;
-            let mut sc: u64 = 0;
-            let mut top_here: BinaryHeap<Reverse<RecentItem>> = BinaryHeap::new();
-            for (ent_idx, ent) in rd.enumerate() {
-                if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
-                    break;
-                }
-                let e = match ent {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                match classify_entry(&e) {
-                    Some('d') => subdirs.push(e.path().to_string_lossy().into_owned()),
-                    Some(_) => {
-                        let md = match e.metadata() {
-                            Ok(m) => m,
-                            Err(_) => {
-                                errs += 1;
-                                continue;
-                            }
-                        };
-                        sc += 1;
-                        let mt = mtime_ns(&md);
-                        if mt < cutoff_ns || md.len() < minb {
+            let e = match ent {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            match classify_entry(&e) {
+                Some('d') => subdirs.push(e.path().to_string_lossy().into_owned()),
+                Some(_) => {
+                    let md = match e.metadata() {
+                        Ok(m) => m,
+                        Err(_) => {
+                            errs += 1;
                             continue;
                         }
-                        let sz = md.len();
-                        // Full Ord comparison (mtime, size, path) keeps the top-n
-                        // set independent of traversal order when mtimes tie. The
-                        // path string is built only when the file can enter the heap
-                        // (or ties with the current worst item on mtime and size).
-                        let mut path: Option<String> = None;
-                        let beats = if topn == 0 {
-                            false
-                        } else if top_here.len() < topn {
-                            true
-                        } else {
-                            let Reverse(ti) = top_here.peek().unwrap();
-                            match mt.cmp(&ti.mt).then(sz.cmp(&ti.sz)) {
-                                Ordering::Greater => true,
-                                Ordering::Less => false,
-                                Ordering::Equal => {
-                                    path = Some(e.path().to_string_lossy().into_owned());
-                                    path.as_deref().unwrap() > ti.path.as_str()
-                                }
+                    };
+                    sc += 1;
+                    let mt = mtime_ns(&md);
+                    if mt < cutoff_ns || md.len() < minb {
+                        continue;
+                    }
+                    let sz = md.len();
+                    // Full Ord comparison (mtime, size, path) keeps the top-n
+                    // set independent of traversal order when mtimes tie. The
+                    // path string is built only when the file can enter the heap
+                    // (or ties with the current worst item on mtime and size).
+                    let mut path: Option<String> = None;
+                    let beats = if topn == 0 {
+                        false
+                    } else if top_here.len() < topn {
+                        true
+                    } else {
+                        let Reverse(ti) = top_here.peek().unwrap();
+                        match mt.cmp(&ti.mt).then(sz.cmp(&ti.sz)) {
+                            Ordering::Greater => true,
+                            Ordering::Less => false,
+                            Ordering::Equal => {
+                                path = Some(e.path().to_string_lossy().into_owned());
+                                path.as_deref().unwrap() > ti.path.as_str()
                             }
-                        };
-                        if beats {
-                            let p = path.unwrap_or_else(|| e.path().to_string_lossy().into_owned());
-                            if top_here.len() >= topn {
-                                top_here.pop();
-                            }
-                            top_here.push(Reverse(RecentItem { mt, sz, path: p }));
                         }
+                    };
+                    if beats {
+                        let p = path.unwrap_or_else(|| e.path().to_string_lossy().into_owned());
+                        if top_here.len() >= topn {
+                            top_here.pop();
+                        }
+                        top_here.push(Reverse(RecentItem { mt, sz, path: p }));
                     }
-                    None => {}
+                }
+                None => {}
+            }
+        }
+        Some((
+            subdirs,
+            errs,
+            sc,
+            top_here.into_iter().map(|Reverse(it)| it).collect(),
+        ))
+    };
+    type RecentScan = Option<(Vec<String>, i64, u64, Vec<RecentItem>)>;
+    let cancelled = std::thread::scope(|scope| {
+        let mut pool: Option<crate::fsops::Pool<'_, String, RecentScan>> = None;
+        let mut batch: Vec<String> = Vec::with_capacity(DIR_BATCH);
+        loop {
+            if crate::mcp::cancel_requested() {
+                return true;
+            }
+            batch.clear();
+            while batch.len() < DIR_BATCH {
+                match q.next() {
+                    Some(d) => batch.push(d),
+                    None => break,
                 }
             }
-            Some((
-                subdirs,
-                errs,
-                sc,
-                top_here.into_iter().map(|Reverse(it)| it).collect(),
-            ))
-        };
-        let results: Vec<Option<(Vec<String>, i64, u64, Vec<RecentItem>)>> =
-            if threads > 1 && batch.len() >= DIR_PAR_MIN {
-                crate::fsops::par_map(&batch, threads, scan)
+            if batch.is_empty() {
+                break;
+            }
+            let dirs = std::mem::take(&mut batch);
+            let results: Vec<RecentScan> = if threads > 1 && dirs.len() >= DIR_PAR_MIN {
+                let p = pool.get_or_insert_with(|| crate::fsops::Pool::new(scope, threads, &scan));
+                p.map(dirs)
             } else {
-                batch.iter().map(|d| scan(d.as_str())).collect()
+                dirs.iter().map(&scan).collect()
             };
-        for res in results {
-            let (subdirs, errs, sc, top_here) = match res {
-                Some(r) => r,
-                None => {
-                    errors += 1;
-                    continue;
-                }
-            };
-            for s in subdirs {
-                q.push(s);
-            }
-            errors += errs;
-            scanned += sc;
-            for it in top_here {
-                if heap.len() < topn || heap.peek().is_some_and(|Reverse(ti)| it > *ti) {
-                    if heap.len() >= topn {
-                        heap.pop();
+            for res in results {
+                let (subdirs, errs, sc, top_here) = match res {
+                    Some(r) => r,
+                    None => {
+                        errors += 1;
+                        continue;
                     }
-                    heap.push(Reverse(it));
+                };
+                for s in subdirs {
+                    q.push(s);
+                }
+                errors += errs;
+                scanned += sc;
+                for it in top_here {
+                    if heap.len() < topn || heap.peek().is_some_and(|Reverse(ti)| it > *ti) {
+                        if heap.len() >= topn {
+                            heap.pop();
+                        }
+                        heap.push(Reverse(it));
+                    }
                 }
             }
         }
+        false
+    });
+    if cancelled {
+        return Ok(1);
     }
     let elapsed = elapsed0 + t0.elapsed().as_secs_f64();
     let paused = q.is_paused();

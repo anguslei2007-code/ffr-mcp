@@ -100,73 +100,82 @@ pub fn cmd_du(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut q = DirQueue::new(&root, pending, budget);
     const DIR_BATCH: usize = 256;
     const DIR_PAR_MIN: usize = 32;
-    let mut batch: Vec<String> = Vec::with_capacity(DIR_BATCH);
-    loop {
-        if crate::mcp::cancel_requested() {
-            return Ok(1);
-        }
-        batch.clear();
-        while batch.len() < DIR_BATCH {
-            match q.next() {
-                Some(d) => batch.push(d),
-                None => break,
+    // Per-directory scan: returns None when read_dir fails (counted as one
+    // error), else (subdirs, bytes, files, per-entry errors).
+    let scan = |d: &String| -> Option<(Vec<String>, u64, u64, i64)> {
+        let rd = fs::read_dir(d).ok()?;
+        let mut subdirs: Vec<String> = Vec::new();
+        let mut lb: u64 = 0;
+        let mut lf: u64 = 0;
+        let mut errs: i64 = 0;
+        for (ent_idx, ent) in rd.enumerate() {
+            if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
+                break;
             }
-        }
-        if batch.is_empty() {
-            break;
-        }
-        // Per-directory scan: returns None when read_dir fails (counted as one
-        // error), else (subdirs, bytes, files, per-entry errors).
-        let scan = |d: &str| -> Option<(Vec<String>, u64, u64, i64)> {
-            let rd = fs::read_dir(d).ok()?;
-            let mut subdirs: Vec<String> = Vec::new();
-            let mut lb: u64 = 0;
-            let mut lf: u64 = 0;
-            let mut errs: i64 = 0;
-            for (ent_idx, ent) in rd.enumerate() {
-                if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
-                    break;
-                }
-                let e = match ent {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                match classify_entry(&e) {
-                    Some('d') => subdirs.push(e.path().to_string_lossy().into_owned()),
-                    Some(_) => match e.metadata() {
-                        Ok(md) => {
-                            lb += md.len();
-                            lf += 1;
-                        }
-                        Err(_) => {
-                            errs += 1;
-                        }
-                    },
-                    None => {}
-                }
-            }
-            Some((subdirs, lb, lf, errs))
-        };
-        let results: Vec<Option<(Vec<String>, u64, u64, i64)>> =
-            if threads > 1 && batch.len() >= DIR_PAR_MIN {
-                crate::fsops::par_map(&batch, threads, scan)
-            } else {
-                batch.iter().map(|d| scan(d.as_str())).collect()
+            let e = match ent {
+                Ok(e) => e,
+                Err(_) => continue,
             };
-        for (i, res) in results.into_iter().enumerate() {
-            match res {
-                None => errors += 1,
-                Some((subdirs, lb, lf, errs)) => {
-                    for s in subdirs {
-                        q.push(s);
+            match classify_entry(&e) {
+                Some('d') => subdirs.push(e.path().to_string_lossy().into_owned()),
+                Some(_) => match e.metadata() {
+                    Ok(md) => {
+                        lb += md.len();
+                        lf += 1;
                     }
-                    errors += errs;
-                    let cur = local.entry(batch[i].clone()).or_insert((0, 0));
-                    cur.0 += lb;
-                    cur.1 += lf;
+                    Err(_) => {
+                        errs += 1;
+                    }
+                },
+                None => {}
+            }
+        }
+        Some((subdirs, lb, lf, errs))
+    };
+    type DuScan = Option<(Vec<String>, u64, u64, i64)>;
+    let cancelled = std::thread::scope(|scope| {
+        let mut pool: Option<crate::fsops::Pool<'_, String, DuScan>> = None;
+        let mut batch: Vec<String> = Vec::with_capacity(DIR_BATCH);
+        loop {
+            if crate::mcp::cancel_requested() {
+                return true;
+            }
+            batch.clear();
+            while batch.len() < DIR_BATCH {
+                match q.next() {
+                    Some(d) => batch.push(d),
+                    None => break,
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let dirs = std::mem::take(&mut batch);
+            let results: Vec<DuScan> = if threads > 1 && dirs.len() >= DIR_PAR_MIN {
+                let p = pool.get_or_insert_with(|| crate::fsops::Pool::new(scope, threads, &scan));
+                p.map(dirs.clone())
+            } else {
+                dirs.iter().map(&scan).collect()
+            };
+            for (i, res) in results.into_iter().enumerate() {
+                match res {
+                    None => errors += 1,
+                    Some((subdirs, lb, lf, errs)) => {
+                        for s in subdirs {
+                            q.push(s);
+                        }
+                        errors += errs;
+                        let cur = local.entry(dirs[i].clone()).or_insert((0, 0));
+                        cur.0 += lb;
+                        cur.1 += lf;
+                    }
                 }
             }
         }
+        false
+    });
+    if cancelled {
+        return Ok(1);
     }
     let elapsed = elapsed0 + t0.elapsed().as_secs_f64();
     let paused = q.is_paused();
