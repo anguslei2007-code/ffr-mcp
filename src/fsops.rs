@@ -807,7 +807,11 @@ mod winlist {
     const TAG_MOUNT_POINT: u32 = 0xA000_0003;
     const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
     const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
-    const BUF_LEN: usize = 64 * 1024;
+    // Query buffer: starts small and grows only when a directory does not fit
+    // (a fresh 64 KiB per worker thread cost ~0.5 ms of first-touch faults in
+    // cold short-lived commands).
+    const BUF_INIT: usize = 8 * 1024;
+    const BUF_MAX: usize = 256 * 1024;
     const EPOCH_DIFF_100NS: i64 = 116_444_736_000_000_000;
 
     thread_local! {
@@ -868,10 +872,9 @@ mod winlist {
                 Some(b) => b,
                 None => &mut fallback,
             };
-            if buf.len() < BUF_LEN {
-                buf.resize(BUF_LEN, 0);
+            if buf.len() < BUF_INIT {
+                buf.resize(BUF_INIT, 0);
             }
-            let blen = buf.len() as u32;
             unsafe {
                 // FILE_LIST_DIRECTORY | SYNCHRONIZE; share read/write/delete;
                 // FILE_OPEN; FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT |
@@ -904,7 +907,7 @@ mod winlist {
                         std::ptr::null_mut(),
                         &mut iosb,
                         buf.as_mut_ptr() as *mut c_void,
-                        blen,
+                        buf.len() as u32,
                         2, // FileFullDirectoryInformation
                         0,
                         std::ptr::null_mut(),
@@ -961,6 +964,11 @@ mod winlist {
                             break;
                         }
                         off += next as usize;
+                    }
+                    if rc == STATUS_BUFFER_OVERFLOW && buf.len() < BUF_MAX {
+                        // Grow for the remaining entries of a large directory.
+                        let grown = (buf.len() * 2).min(BUF_MAX);
+                        buf.resize(grown, 0);
                     }
                 }
                 NtClose(handle);

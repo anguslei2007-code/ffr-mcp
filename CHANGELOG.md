@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — fix: lazy native-lister query buffer (small-tree regression)
+
+- **`fsops::list_dir_entries` buffer growth**: the native lister allocated and zeroed a 64 KiB `NtQueryDirectoryFile` buffer per worker thread up front. In short-lived commands scanning a small tree (e.g. `du` / `report` on ~60 directories, 13–17 ms total) 8 workers × 64 KiB of first-touch page faults cost ~0.5–1 ms versus v1.0.2 (`du` small tree 0.94–0.95×, `report` small tree 0.89–0.96×). The buffer now starts at 8 KiB and doubles only on `STATUS_BUFFER_OVERFLOW` (capped at 256 KiB). Re-measured vs v1.0.2: `du` small tree 1.01×, `report` small tree 1.00×, `du` / `report` / `find` on the real Python tree 1.18–1.29×, `ls flat10k --long` 1.48×; outputs byte-identical; cargo test 7/7, `tests/test_ffr.py` 151/151.
+
 ## Unreleased — fix: persistent grep enumeration workers (multi-root and small-tree regression)
 
 - **`grep` enumeration pool**: `grep_dir_parallel` spawned its own scoped pool of up to 8 enumeration threads for *every root path*. With 60 root directories (`grep PATTERN d00 … d59`) that was ~480 thread creations ≈ 130 ms slower than v1.0.2 in the full 42-task benchmark (`grep_1200txt_60roots` 84.5 → 214 ms), and every small directory root paid ~3.5 ms for workers it did not need (`grep_logs30` 12.2 → 15.2 ms). The enumeration workers are now a per-command lazy pool (`EnumWorkers` / `LazyEnum`) shared across all roots; the root directory is always listed on the main thread, and the pool is created only once ≥32 directories are pending (flat roots and tiny trees never spawn it — same lazy policy as the scan pool). Re-measured: `grep_1200txt_60roots` 214 → 85.1 ms (1.04× vs v1.0.2, 1.38× vs `findstr`), `grep_logs30` 15.2 → 14.8 ms (1.40× vs `findstr`), `grep_1200txt_1root` 1.02×, `grep_empty_file` 1.03×, `SCALE grep_tree` 1.25× and `SCALE grep_flat10k` 1.09× vs v1.0.2, all outputs byte-identical; cargo test 7/7, `tests/test_ffr.py` 151/151.
