@@ -295,7 +295,7 @@ The full list — per-tool bounds, state/device-path rules, Job Object and EOF-c
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-151 checks covering MCP protocol negotiation and hardening (byte caps, truncation, cancellation, stdin-EOF cleanup), filesystem safety regressions, installer convergence and skip/require behaviour, self-update, and an FFI smoke pass. Needs a Windows desktop session; no admin rights required. The full list lives in [tests/test_ffr.py](tests/test_ffr.py) and the [CHANGELOG](CHANGELOG.md).
+157 checks covering MCP protocol negotiation and hardening (byte caps, truncation, cancellation, stdin-EOF cleanup), filesystem safety regressions, installer convergence and skip/require behaviour, self-update, and an FFI smoke pass. Needs a Windows desktop session; no admin rights required. The full list lives in [tests/test_ffr.py](tests/test_ffr.py) and the [CHANGELOG](CHANGELOG.md).
 
 ## Keywords / topics
 

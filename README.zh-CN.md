@@ -294,7 +294,7 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-151 项检查，覆盖 MCP 协议协商与加固（字节上限、截断、取消、stdin EOF 清理）、文件系统安全回归、安装器收敛与跳过/强制行为、自更新，以及 FFI 冒烟。需要 Windows 桌面会话，不需要管理员。完整清单见 [tests/test_ffr.py](tests/test_ffr.py) 与 [CHANGELOG](CHANGELOG.md)。
+157 项检查，覆盖 MCP 协议协商与加固（字节上限、截断、取消、stdin EOF 清理）、文件系统安全回归、安装器收敛与跳过/强制行为、自更新，以及 FFI 冒烟。需要 Windows 桌面会话，不需要管理员。完整清单见 [tests/test_ffr.py](tests/test_ffr.py) 与 [CHANGELOG](CHANGELOG.md)。
 
 ## 关键词 / Topics
 

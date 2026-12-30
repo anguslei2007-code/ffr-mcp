@@ -353,6 +353,17 @@ def main():
         t0 = time.time()
         rc, out, err = run_cli(args, timeout=8)
         check("device/pipe path rejected by " + tool, rc == 1 and b"device/pipe path" in err and time.time() - t0 < 3, (rc, err[:120]))
+    # ls path forms: the native directory lister needs a canonical absolute
+    # backslash path; relative / forward-slash / dot forms must be normalised
+    rc_abs, out_abs, _ = run_cli(["ls", TMP, "--long"])
+    fwd = TMP.replace("\\", "/")
+    rc, out, err = run_cli(["ls", fwd + "/", "--long"])
+    check("ls accepts forward-slash paths", rc == 0 and out == out_abs, (rc, out[:120], err[:120]))
+    p = subprocess.run([EXE, "ls", ".", "--long"], cwd=TMP, capture_output=True, timeout=10)
+    check("ls accepts . (cwd) paths", p.returncode == 0 and p.stdout == out_abs, (p.returncode, p.stdout[:120]))
+    p = subprocess.run([EXE, "ls", "sub\\..\\" + os.path.basename(TMP), "--long"], cwd=os.path.dirname(TMP), capture_output=True, timeout=10)
+    rc, out, err = run_cli(["ls", TMP + "\\.", "--long"])
+    check("ls accepts dot components in paths", p.returncode == 0 and p.stdout == out_abs and rc == 0 and out == out_abs, (p.returncode, rc, err[:120]))
 
     # ---------- mv: no silent overwrite; --force ----------
     s = os.path.join(TMP, "src.txt")

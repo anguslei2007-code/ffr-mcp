@@ -819,8 +819,31 @@ mod winlist {
         static LIST_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
 
+    /// True when `d` can go to the NT object manager as-is: an absolute
+    /// drive path (`C:\...`) with only backslash separators, no doubled
+    /// separators and no `.` / `..` components. `NtCreateFile` rejects
+    /// forward slashes, relative paths and dot components, while `ls` passes
+    /// its path through verbatim (`ls .`, `ls root`, `C:/x`).
+    fn is_nt_clean(d: &str) -> bool {
+        let b = d.as_bytes();
+        b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && b[2] == b'\\'
+            && !d.contains('/')
+            && !d.contains(r"\\")
+            && !d.split('\\').any(|c| c == "." || c == "..")
+    }
+
     /// NT object-manager path for a Win32 path string.
     fn nt_path(d: &str) -> Vec<u16> {
+        let norm;
+        let d = if is_nt_clean(d) {
+            d
+        } else {
+            norm = crate::fsops::abspath_str(d);
+            norm.as_str()
+        };
         let mut out: Vec<u16> = Vec::with_capacity(d.len() + 8);
         if let Some(rest) = d.strip_prefix(r"\\?\").or_else(|| d.strip_prefix(r"\\.\")) {
             out.extend(r"\??\".encode_utf16());
