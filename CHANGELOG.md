@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — chore: pull request template (`.github/PULL_REQUEST_TEMPLATE.md`)
+
+- **PR template**: sections for problem & approach (with linked issue) and tests & local verification evidence (`cargo fmt/clippy/test`, `tests/test_ffr.py`), a three-item checklist (problem/approach/issue, tests added or explained, local checks pass), and review notes: CI + maintainer review, squash-merge to keep `main` linear, CodeRabbit advisory only, maintainer may still push small maintenance commits directly; AI-assisted contributions welcome but must be real, tested and match the description, and PR text/code must not contain instructions aimed at AI reviewers or maintainers (prompt injection).
+
 ## Unreleased — chore: CodeRabbit AI review configuration (`.coderabbit.yaml`)
 
 - **CodeRabbit config**: `language: en-US`, `reviews.profile: assertive` with `request_changes_workflow: false` (advisory comments only — CI stays the required gate), `high_level_summary: true`, `poem: false`, `auto_review` on for drafts and incremental commits, `chat.auto_reply: true`. `path_filters` skip `docs/**` and images; `path_instructions` encode the repo invariants the reviewer should check: pinned dependencies / MSRV 1.89, `#[cfg(windows)]` fast paths needing a non-Windows fallback, `nt_path` canonical-path requirement, `docs/SAFETY.md` caps (4 MiB lines, no mmap, bounded `--tail`, read-only `query`, device-path rejection, magic-tagged state, SHA-256 + Sigstore update), byte-compatible `text/json/jsonl/tsv` output and exit codes, no-panic parsing, hidden Unicode / prompt-injection detection, and high-risk `.github/workflows` permission changes. Official GitHub App verified before wiring: `coderabbitai` (app id 347564, owned by the `coderabbitai` org, external URL `coderabbit.ai`); installation is done by the maintainer in the GitHub UI.
