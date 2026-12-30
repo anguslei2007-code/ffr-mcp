@@ -40,6 +40,49 @@ def run_cli(args, timeout=30, stdin=None):
     return p.returncode, p.stdout, p.stderr
 
 
+def check_index_outputs():
+    """Neither the live build file nor a previous snapshot is part of the input."""
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    for location in ("root", "nested", "outside"):
+        base = Path(TMP) / ("index-" + location)
+        root = base / "tree"
+        (root / "keep").mkdir(parents=True)
+        dest = root if location == "root" else base
+        if location == "nested":
+            # Enough siblings for the parallel directory scan on multi-core hosts.
+            for i in range(32):
+                (root / ("dir%d" % i)).mkdir()
+            dest = root / "dir7"
+        snapshot = dest / "index.sqlite"
+        lookalike = (dest if dest != base else root) / "index.sqlite.1.2.building"
+        files = {root / "keep" / "index.sqlite": b"keep", root / "other.sqlite": b"db", lookalike: b"x"}
+        for path, data in files.items():
+            path.write_bytes(data)
+        expected = {path: len(data) for path, data in files.items()}
+        totals = (len(expected), sum(expected.values()))
+        for stage in ("first build", "rebuild"):
+            if stage == "rebuild" and location == "nested" and os.name == "nt":
+                alternate = root / "DIR7" / "INDEX.SQLITE"
+                if alternate.exists():
+                    snapshot = alternate
+            rc, out, err = run_cli(["index", root, "--db", snapshot, "--json"])
+            label = "index %s %s excludes only its own output" % (location, stage)
+            if rc != 0:
+                check(label, False, (rc, err[:150]))
+                continue
+            summary = json.loads(out)
+            with closing(sqlite3.connect(snapshot)) as conn:
+                rows = {Path(p): n for p, n in conn.execute("SELECT path, size FROM entries WHERE kind=0")}
+                meta = dict(conn.execute("SELECT k, v FROM meta"))
+            check(label, rows == expected and summary["errors"] == 0
+                  and (summary["files"], summary["bytes"]) == totals
+                  and (int(meta["files"]), int(meta["bytes"])) == totals,
+                  (set(rows) ^ set(expected), totals, summary))
+
+
 def run_cli_file(args, timeout=30):
     """stdout/stderr to files: for `job start`, whose background child inherits pipe handles."""
     out = os.path.join(TMP, "_out.txt")
@@ -275,6 +318,7 @@ def main():
     check("index exclude string is a glob", (not is_err) and ("subdir" not in paths) and ("keepdir" in paths), (text[:80], paths[:200]))
     rc, out, err = run_cli(["find", d, "--name", "[kK]*"])
     check("find name char-class glob works", rc == 0 and b"keepdir" in out and b"subdir" not in out, (rc, out[:160], err[:80]))
+    check_index_outputs()
 
     # ---------- numeric validation: no crash ----------
     rc, out, err = run_cli(["watch", TMP, "--seconds", "1e308"])
