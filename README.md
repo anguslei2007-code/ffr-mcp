@@ -200,7 +200,7 @@ Deploy the ffr MCP server on this Windows machine.
    table (existing configs are backed up first; an existing [mcp_servers.ff] block is updated to the
    new path; do not remove or modify other MCP servers). Harnesses that are not installed are skipped
    with a notice (exit code 0); add -Strict to make all three mandatory; add -InstallCosign to install Sigstore cosign for signature-verified updates.
-4. Verify the install output shows "ff 1.0.2-rust" (run: & "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version),
+4. Verify the install output shows "ff 1.0.3-rust" (run: & "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version),
    and that the configs contain mcpServers.ff / [mcp_servers.ff] with command ...\ffr.exe, args ["mcp"]
    (and CC Switch shows ff enabled for Codex).
 5. When done, tell me to fully quit and restart Claude Desktop / Codex / CC Switch, then confirm the ff
