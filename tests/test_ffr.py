@@ -57,22 +57,26 @@ def check_index_outputs():
                 (root / ("dir%d" % i)).mkdir()
             dest = root / "dir7"
         snapshot = dest / "index.sqlite"
-        lookalike = (dest if dest != base else root) / "index.sqlite.1.2.building"
-        files = {root / "keep" / "index.sqlite": b"keep", root / "other.sqlite": b"db", lookalike: b"x"}
+        prior = base / "prior.sqlite"
+        lookalike = (root if location == "outside" else dest) / "index.sqlite.1.2.building"
+        other = root / "keep" / "index.sqlite"
+        files = {other: b"keep", root / "other.sqlite": b"db", lookalike: b"x"}
         for path, data in files.items():
             path.write_bytes(data)
-        expected = {path: len(data) for path, data in files.items()}
-        totals = (len(expected), sum(expected.values()))
         for stage in ("first build", "rebuild"):
-            if stage == "rebuild" and location == "nested" and os.name == "nt":
+            if stage == "rebuild" and location == "nested":
+                # A real change to a same-named input must still appear in diff.
+                other.write_bytes(b"keep!")
                 alternate = root / "DIR7" / "INDEX.SQLITE"
-                if alternate.exists():
+                if os.name == "nt" and alternate.exists():
                     snapshot = alternate
+            expected = {path: path.stat().st_size for path in files}
+            totals = (len(expected), sum(expected.values()))
             rc, out, err = run_cli(["index", root, "--db", snapshot, "--json"])
             label = "index %s %s excludes only its own output" % (location, stage)
             if rc != 0:
                 check(label, False, (rc, err[:150]))
-                continue
+                break
             summary = json.loads(out)
             with closing(sqlite3.connect(snapshot)) as conn:
                 rows = {Path(p): n for p, n in conn.execute("SELECT path, size FROM entries WHERE kind=0")}
@@ -81,6 +85,18 @@ def check_index_outputs():
                   and (summary["files"], summary["bytes"]) == totals
                   and (int(meta["files"]), int(meta["bytes"])) == totals,
                   (set(rows) ^ set(expected), totals, summary))
+            if stage == "first build":
+                shutil.copyfile(snapshot, prior)
+                continue
+
+            rc, out, err = run_cli(["diff", prior, snapshot, "--json"])
+            diff = json.loads(out) if rc == 0 else {}
+            changes = [(Path(r["path"]), r["change"], r["delta"]) for r in diff.get("items", [])]
+            growth = 1 if location == "nested" else 0
+            expected_changes = [(other, "grew", growth)] if growth else []
+            check("index %s diff shows only input changes" % location,
+                  rc == 0 and changes == expected_changes and diff["net_bytes"] == growth,
+                  (rc, changes, diff.get("net_bytes"), err[:150]))
 
 
 def run_cli_file(args, timeout=30):
